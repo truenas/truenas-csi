@@ -294,6 +294,11 @@ func (h *ISCSIHandler) Unstage(ctx context.Context, req *UnstageRequest) error {
 
 	// Unmount if mounted
 	if !notMounted {
+		// The mount is the last place that names the device, so a missing
+		// connector file is rebuilt from it before it goes.
+		if err := h.recoverConnector(req.VolumeID, req.StagingPath); err != nil {
+			return err
+		}
 		if err := h.mounter.Unmount(req.StagingPath); err != nil {
 			return fmt.Errorf("failed to unmount staging path: %w", err)
 		}
@@ -320,7 +325,7 @@ func (h *ISCSIHandler) Unstage(ctx context.Context, req *UnstageRequest) error {
 func (h *ISCSIHandler) cleanupISCSISession(volumeID string) error {
 	cpath := connectorPath(volumeID)
 	if _, err := os.Stat(cpath); err != nil {
-		return nil // No connector file, nothing to clean up
+		return h.logoutTargetByName(volumeID)
 	}
 
 	// Try to load connector - GetConnectorFromFile may fail validation if
@@ -344,6 +349,82 @@ func (h *ISCSIHandler) cleanupISCSISession(volumeID string) error {
 	if err := os.Remove(cpath); err != nil && !os.IsNotExist(err) {
 		return fmt.Errorf("failed to remove connector file %s: %w", cpath, err)
 	}
+	return nil
+}
+
+// recoverConnector writes a connector file for a staged volume that has none, from
+// the session behind its staging mount's device. A volume staged before the
+// connector directory was kept on the host has no file, and without one
+// cleanupISCSISession could not tell which target to log out of.
+//
+// It must run before the unmount, while the mount still names the device. The
+// file, rather than a value held in memory, is what carries the target to the
+// logout, so that an unstage retried after a failed logout still finds it.
+func (h *ISCSIHandler) recoverConnector(volumeID, stagingPath string) error {
+	cpath := connectorPath(volumeID)
+	if _, err := os.Stat(cpath); err == nil {
+		return nil
+	}
+
+	device := h.stagingDevice(stagingPath)
+	if device == "" {
+		return nil
+	}
+	target, err := iscsiTargetForDevice(device)
+	if err != nil {
+		// logoutTargetByName still looks for the session by the volume's target
+		// name once the mount is gone.
+		h.log.Info("No connector file for volume and its session could not be read from the device", "volumeId", volumeID, "device", device, "error", err)
+		return nil
+	}
+
+	connector := &iscsilib.Connector{
+		VolumeName:    volumeID,
+		TargetIqn:     target.IQN,
+		TargetPortals: target.Portals,
+	}
+	if err := iscsilib.PersistConnector(connector, cpath); err != nil {
+		return fmt.Errorf("failed to record iSCSI target %s of volume %s before unmounting: %w", target.IQN, volumeID, err)
+	}
+	h.log.Info("No connector file for volume, recovered the iSCSI target from the device", "volumeId", volumeID, "device", device, "targetIqn", target.IQN, "portals", target.Portals)
+	return nil
+}
+
+// stagingDevice returns the source device of the mount at stagingPath, or "".
+func (h *ISCSIHandler) stagingDevice(stagingPath string) string {
+	mounts, err := h.mounter.List()
+	if err != nil {
+		h.log.V(LogLevelDebug).Info("Failed to list mounts", "error", err)
+		return ""
+	}
+	// Paths can be mounted over; the last matching entry is the effective mount.
+	var device string
+	target := filepath.Clean(stagingPath)
+	for _, m := range mounts {
+		if filepath.Clean(m.Path) == target && strings.HasPrefix(m.Device, devicePrefixDev) {
+			device = m.Device
+		}
+	}
+	return device
+}
+
+// logoutTargetByName logs out of the volume's target when the node is logged in to
+// it but no connector file records it: a raw block volume, which has no staging
+// mount to recover the target from, or an unstage retried after the unmount went
+// through. Finding no session is success, which keeps unstage idempotent; finding
+// one and failing to log out is an error, so the CSI call is retried.
+func (h *ISCSIHandler) logoutTargetByName(volumeID string) error {
+	target, err := iscsiTargetByName(makeISCSITargetSuffix(volumeID))
+	if err != nil {
+		return fmt.Errorf("failed to look up the iSCSI session of volume %s: %w", volumeID, err)
+	}
+	if target == nil {
+		return nil
+	}
+	if err := logoutISCSITarget(target.IQN, target.Portals); err != nil {
+		return fmt.Errorf("failed to log out of iSCSI target %s: %w", target.IQN, err)
+	}
+	h.log.Info("No connector file for volume, logged out of its iSCSI target by name", "volumeId", volumeID, "targetIqn", target.IQN)
 	return nil
 }
 
