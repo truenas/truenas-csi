@@ -343,13 +343,19 @@ func TestCleanupISCSISession_RemovesConnectorOnSuccess(t *testing.T) {
 	}
 }
 
-// No connector file means there is nothing to log out of, which must not be an error.
+// No connector file and no session to the volume's target means there is nothing to
+// log out of, which must not be an error: it is what a repeated unstage finds.
 func TestCleanupISCSISession_NoConnector(t *testing.T) {
 	useTempConnectorDir(t)
+	useFakeSysfs(t)
+	calls := stubLogout(t, nil)
 
 	handler := &ISCSIHandler{log: logr.Discard()}
 	if err := handler.cleanupISCSISession("tank/pvc-missing"); err != nil {
 		t.Errorf("cleanupISCSISession() with no connector file = %v, want nil", err)
+	}
+	if len(*calls) != 0 {
+		t.Errorf("logouts = %+v, want none", *calls)
 	}
 }
 
