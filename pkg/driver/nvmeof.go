@@ -30,10 +30,14 @@ const (
 	// nvmeByIDPrefix is the udev by-id symlink prefix for a namespace UUID.
 	nvmeByIDPrefix = "/dev/disk/by-id/nvme-uuid."
 
-	nvmeSysClassDir = "/sys/class/nvme"
-
 	nvmeDeviceWaitAttempts = 30
 	nvmeDeviceWaitInterval = 200 * time.Millisecond
+)
+
+// Where sysfs lists NVMe controllers and block devices. Overridable in tests.
+var (
+	nvmeSysClassDir = "/sys/class/nvme"
+	nvmeSysBlockDir = "/sys/class/block"
 )
 
 // NVMeOFHandler implements the ProtocolHandler interface for NVMe-oF/TCP volumes.
@@ -403,6 +407,11 @@ func (h *NVMeOFHandler) Unstage(ctx context.Context, req *UnstageRequest) error 
 	}
 
 	if !notMounted {
+		// The mount is the last place that names the device, so a missing
+		// connector file is rebuilt from it before it goes.
+		if err := h.recoverConnector(req.VolumeID, req.StagingPath); err != nil {
+			return err
+		}
 		if err := h.mounter.Unmount(req.StagingPath); err != nil {
 			return fmt.Errorf("failed to unmount staging path: %w", err)
 		}
@@ -426,6 +435,11 @@ func (h *NVMeOFHandler) Unstage(ctx context.Context, req *UnstageRequest) error 
 // not happen.
 func (h *NVMeOFHandler) cleanupNVMeSession(ctx context.Context, volumeID string) error {
 	info := h.loadConnector(volumeID)
+	if info == nil {
+		if err := h.disconnectByName(ctx, volumeID); err != nil {
+			return err
+		}
+	}
 	// Disconnecting a subsystem that is not connected is an error in nvme-cli, so
 	// the check keeps repeated unstage attempts idempotent.
 	if info != nil && info.SubNQN != "" && nvmeSubsystemConnected(info.SubNQN) {
