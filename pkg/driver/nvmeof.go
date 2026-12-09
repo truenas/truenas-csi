@@ -8,6 +8,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"slices"
+	"strconv"
 	"strings"
 	"time"
 
@@ -22,6 +23,9 @@ var (
 
 	// nvmeSysClassDir lists the node's NVMe controllers; overridable in tests.
 	nvmeSysClassDir = "/sys/class/nvme"
+
+	// nvmeSysBlockDir lists the node's block devices; overridable in tests.
+	nvmeSysBlockDir = "/sys/block"
 
 	// nvmeHostIDNamespace is the UUIDv5 namespace for host IDs derived from a node
 	// name and a host NQN. Changing it changes every derived host ID.
@@ -43,6 +47,14 @@ const (
 	// Attributes of a fabrics controller in nvmeSysClassDir.
 	nvmeSysHostNQN = "hostnqn"
 	nvmeSysHostID  = "hostid"
+
+	// Attributes of a block device in nvmeSysBlockDir.
+	nvmeSysBlockSubsysNQN    = "device/subsysnqn"
+	nvmeSysBlockMaxSectorsKB = "queue/max_sectors_kb"
+
+	// nvmeMaxRequestBytes is the largest request the node sends to a namespace:
+	// the maximum transfer size TrueNAS 27 advertises. See capNVMeRequestSize.
+	nvmeMaxRequestBytes = 1 * MiB
 
 	nvmeDeviceWaitAttempts = 30
 	nvmeDeviceWaitInterval = 200 * time.Millisecond
@@ -82,12 +94,14 @@ func NewNVMeOFHandler(mounter *mount.SafeFormatAndMount, nodeID string, log logr
 	if err := os.MkdirAll(connectorDir, 0o750); err != nil {
 		return nil, fmt.Errorf("failed to create connector directory %s: %w", connectorDir, err)
 	}
-	return &NVMeOFHandler{
+	h := &NVMeOFHandler{
 		mounter: mounter,
 		resizer: mount.NewResizeFs(mounter.Exec),
 		nodeID:  nodeID,
 		log:     log,
-	}, nil
+	}
+	h.capStagedRequestSizes()
+	return h, nil
 }
 
 // Protocol returns the protocol name.
@@ -141,6 +155,11 @@ func (h *NVMeOFHandler) Stage(ctx context.Context, req *StageRequest) (*StageRes
 	h.log.V(LogLevelDebug).Info("NVMe-oF connected", "device", devicePath, "subnqn", config.SubNQN)
 
 	h.persistConnector(req.VolumeID, config, devicePath)
+
+	// Before anything writes to the volume, mkfs included.
+	if err := h.capNVMeRequestSize(req.VolumeID, config.SubNQN, devicePath); err != nil {
+		return nil, err
+	}
 
 	// Block volumes: return the device path, no filesystem.
 	if req.IsBlockVolume {
@@ -268,6 +287,88 @@ func nvmeHostIDInUse(hostNQN string) string {
 		}
 	}
 	return ""
+}
+
+// capNVMeRequestSize lowers the largest request the node sends to subnqn's
+// namespace to nvmeMaxRequestBytes. TrueNAS 25.10 advertises no maximum transfer
+// size, and a 32 MiB optimal write size that recent kernels adopt as their request
+// size, yet some of its releases reject commands larger than 4 MiB. A buffered
+// write merged past that fails after the application was told it succeeded, so
+// its data never reaches the volume. TrueNAS 27 advertises 1 MiB itself, which
+// leaves nothing to lower.
+//
+// With native multipath, requests are merged on the hidden path devices, so those
+// are capped along with the namespace device. devicePath, when set, is the
+// namespace device just staged, capped even if it cannot be matched to subnqn.
+func (h *NVMeOFHandler) capNVMeRequestSize(volumeID, subnqn, devicePath string) error {
+	devices := nvmeBlockDevicesBySubsysNQN(subnqn)
+	if devicePath != "" {
+		if dev := filepath.Base(devicePath); !slices.Contains(devices, dev) {
+			devices = append(devices, dev)
+		}
+	}
+
+	maxKB := nvmeMaxRequestBytes / KiB
+	for _, dev := range devices {
+		attr := filepath.Join(nvmeSysBlockDir, dev, nvmeSysBlockMaxSectorsKB)
+		data, err := os.ReadFile(attr)
+		if err != nil {
+			return fmt.Errorf("failed to read the request size of %s: %w", dev, err)
+		}
+		current, err := strconv.Atoi(strings.TrimSpace(string(data)))
+		if err != nil {
+			return fmt.Errorf("failed to read the request size of %s: %w", dev, err)
+		}
+		if current <= maxKB {
+			continue
+		}
+		if err := os.WriteFile(attr, []byte(strconv.Itoa(maxKB)), 0o644); err != nil {
+			return fmt.Errorf("failed to cap the request size of %s at %d KiB: %w", dev, maxKB, err)
+		}
+		h.log.V(LogLevelInfo).Info("Capped NVMe-oF request size", "volumeId", volumeID, "device", dev, "fromKiB", current, "toKiB", maxKB)
+	}
+	return nil
+}
+
+// nvmeBlockDevicesBySubsysNQN returns the block devices of subsystem subnqn: its
+// namespace device and, with native multipath, the path devices behind it. The
+// driver gives every volume a subsystem of its own.
+func nvmeBlockDevicesBySubsysNQN(subnqn string) []string {
+	if subnqn == "" {
+		return nil
+	}
+	entries, err := os.ReadDir(nvmeSysBlockDir)
+	if err != nil {
+		return nil
+	}
+	var devices []string
+	for _, e := range entries {
+		data, err := os.ReadFile(filepath.Join(nvmeSysBlockDir, e.Name(), nvmeSysBlockSubsysNQN))
+		if err == nil && strings.TrimSpace(string(data)) == subnqn {
+			devices = append(devices, e.Name())
+		}
+	}
+	return devices
+}
+
+// capStagedRequestSizes caps the request size of the NVMe-oF volumes staged
+// before the node plugin started, since an upgraded node does not stage them
+// again. Only devices still connected to a volume's subsystem are touched: the
+// recorded device name may since belong to another disk.
+func (h *NVMeOFHandler) capStagedRequestSizes() {
+	paths, err := filepath.Glob(filepath.Join(connectorDir, "*"+nvmeConnectorExt))
+	if err != nil {
+		return
+	}
+	for _, path := range paths {
+		info := h.readConnector(path)
+		if info == nil {
+			continue
+		}
+		if err := h.capNVMeRequestSize(info.VolumeID, info.SubNQN, ""); err != nil {
+			h.log.Error(err, "Failed to cap the request size of a staged NVMe-oF volume", "volumeId", info.VolumeID)
+		}
+	}
 }
 
 // nvmeDisconnect disconnects all controllers for a subsystem NQN. Safe because the
@@ -431,9 +532,14 @@ func (h *NVMeOFHandler) persistConnector(volumeID string, config *NVMeOFConfig, 
 	}
 }
 
-// loadConnector reads the connector file, or returns nil if absent/invalid.
+// loadConnector reads volumeID's connector file, or returns nil if absent/invalid.
 func (h *NVMeOFHandler) loadConnector(volumeID string) *nvmeConnectorInfo {
-	data, err := os.ReadFile(nvmeConnectorPath(volumeID))
+	return h.readConnector(nvmeConnectorPath(volumeID))
+}
+
+// readConnector reads the connector file at path, or returns nil if absent/invalid.
+func (h *NVMeOFHandler) readConnector(path string) *nvmeConnectorInfo {
+	data, err := os.ReadFile(path)
 	if err != nil {
 		return nil
 	}

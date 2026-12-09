@@ -5,6 +5,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"github.com/go-logr/logr"
@@ -221,6 +222,113 @@ func TestNVMeHostID_ReusesConnectedHostID(t *testing.T) {
 	if got := h.nvmeHostID(hostNQN + "-2"); got == inUse {
 		t.Errorf("nvmeHostID() for an unconnected NQN = %s, want a derived ID", got)
 	}
+}
+
+// fakeBlockDev is a block device for fakeNVMeSysBlock: its subsystem NQN (none if
+// empty) and request size in KiB.
+type fakeBlockDev struct {
+	subnqn       string
+	maxSectorsKB string
+}
+
+// fakeNVMeSysBlock points nvmeSysBlockDir at a temporary directory holding the
+// given block devices. Restored automatically at test cleanup.
+func fakeNVMeSysBlock(t *testing.T, devs map[string]fakeBlockDev) {
+	t.Helper()
+	dir := t.TempDir()
+	for name, d := range devs {
+		files := map[string]string{nvmeSysBlockMaxSectorsKB: d.maxSectorsKB}
+		if d.subnqn != "" {
+			files[nvmeSysBlockSubsysNQN] = d.subnqn
+		}
+		for rel, value := range files {
+			path := filepath.Join(dir, name, rel)
+			if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(path, []byte(value+"\n"), 0o644); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	orig := nvmeSysBlockDir
+	nvmeSysBlockDir = dir
+	t.Cleanup(func() { nvmeSysBlockDir = orig })
+}
+
+// checkMaxSectorsKB fails t unless each device's request size is as wanted.
+func checkMaxSectorsKB(t *testing.T, want map[string]string) {
+	t.Helper()
+	for dev, kb := range want {
+		data, err := os.ReadFile(filepath.Join(nvmeSysBlockDir, dev, nvmeSysBlockMaxSectorsKB))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got := strings.TrimSpace(string(data)); got != kb {
+			t.Errorf("%s max_sectors_kb = %s, want %s", dev, got, kb)
+		}
+	}
+}
+
+func TestCapNVMeRequestSize(t *testing.T) {
+	const subnqn = "nqn.2011-06.com.truenas:csi-pvc-a"
+	fakeNVMeSysBlock(t, map[string]fakeBlockDev{
+		"nvme0n1":   {subnqn, "32768"}, // the namespace device
+		"nvme0c0n1": {subnqn, "32768"}, // a multipath path device behind it
+		"nvme0c1n1": {subnqn, "512"},   // already below the cap
+		"nvme1n1":   {"nqn.2011-06.com.truenas:csi-pvc-b", "32768"},
+		"sda":       {"", "32768"},
+	})
+	h := &NVMeOFHandler{log: logr.Discard()}
+
+	if err := h.capNVMeRequestSize("pvc-a", subnqn, "/dev/nvme0n1"); err != nil {
+		t.Fatalf("capNVMeRequestSize() = %v", err)
+	}
+	checkMaxSectorsKB(t, map[string]string{
+		"nvme0n1":   "1024",
+		"nvme0c0n1": "1024",
+		"nvme0c1n1": "512",
+		"nvme1n1":   "32768",
+		"sda":       "32768",
+	})
+}
+
+func TestCapNVMeRequestSize_StagedDevice(t *testing.T) {
+	// A staged device that cannot be matched to its subsystem is capped anyway.
+	fakeNVMeSysBlock(t, map[string]fakeBlockDev{"nvme3n1": {"", "32768"}})
+	h := &NVMeOFHandler{log: logr.Discard()}
+
+	if err := h.capNVMeRequestSize("pvc-a", "nqn.2011-06.com.truenas:csi-pvc-a", "/dev/nvme3n1"); err != nil {
+		t.Fatalf("capNVMeRequestSize() = %v", err)
+	}
+	checkMaxSectorsKB(t, map[string]string{"nvme3n1": "1024"})
+
+	// One whose request size cannot be read fails staging rather than risk the
+	// volume's writes.
+	if err := h.capNVMeRequestSize("pvc-a", "nqn.2011-06.com.truenas:csi-pvc-a", "/dev/nvme9n1"); err == nil {
+		t.Error("capNVMeRequestSize() for a device without a request size = nil, want an error")
+	}
+}
+
+func TestCapStagedRequestSizes(t *testing.T) {
+	const (
+		staged = "nqn.2011-06.com.truenas:csi-pvc-a"
+		gone   = "nqn.2011-06.com.truenas:csi-pvc-gone"
+	)
+	orig := connectorDir
+	connectorDir = t.TempDir()
+	t.Cleanup(func() { connectorDir = orig })
+	fakeNVMeSysBlock(t, map[string]fakeBlockDev{
+		"nvme0n1": {staged, "32768"},
+		// The name the gone volume recorded, now another disk's.
+		"nvme1n1": {"nqn.2014.08.org.nvmexpress:local-disk", "32768"},
+	})
+	h := &NVMeOFHandler{log: logr.Discard()}
+	h.persistConnector("pvc-a", &NVMeOFConfig{SubNQN: staged}, "/dev/nvme0n1")
+	h.persistConnector("pvc-gone", &NVMeOFConfig{SubNQN: gone}, "/dev/nvme1n1")
+
+	h.capStagedRequestSizes()
+	checkMaxSectorsKB(t, map[string]string{"nvme0n1": "1024", "nvme1n1": "32768"})
 }
 
 func TestNVMeConnectArgs_WithDHCHAP(t *testing.T) {
