@@ -69,7 +69,7 @@ func NewNodeServer(cfg *NodeServerConfig) (*NodeServer, error) {
 		return nil, fmt.Errorf("failed to create iSCSI handler: %w", err)
 	}
 
-	nvmeofHandler, err := NewNVMeOFHandler(safeMounter, cfg.Driver.Log())
+	nvmeofHandler, err := NewNVMeOFHandler(safeMounter, cfg.Driver.NodeID(), cfg.Driver.Log())
 	if err != nil {
 		return nil, fmt.Errorf("failed to create NVMe-oF handler: %w", err)
 	}
