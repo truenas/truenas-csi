@@ -2,7 +2,9 @@ package driver
 
 import (
 	"context"
+	"os"
 	"os/exec"
+	"path/filepath"
 	"testing"
 
 	"github.com/go-logr/logr"
@@ -158,9 +160,73 @@ func containsSlash(s string) bool {
 	return false
 }
 
+// fakeNVMeSysfs points nvmeSysClassDir at a temporary directory holding one
+// subdirectory per controller, each with the given attribute files. Restored
+// automatically at test cleanup.
+func fakeNVMeSysfs(t *testing.T, ctrls map[string]map[string]string) {
+	t.Helper()
+	dir := t.TempDir()
+	for ctrl, attrs := range ctrls {
+		if err := os.Mkdir(filepath.Join(dir, ctrl), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		for name, value := range attrs {
+			if err := os.WriteFile(filepath.Join(dir, ctrl, name), []byte(value+"\n"), 0o644); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	orig := nvmeSysClassDir
+	nvmeSysClassDir = dir
+	t.Cleanup(func() { nvmeSysClassDir = orig })
+}
+
+func TestNVMeHostID_Derived(t *testing.T) {
+	fakeNVMeSysfs(t, nil)
+	const hostNQN = "nqn.2026-10.org.example:k8s:cluster1"
+	nodeA := &NVMeOFHandler{nodeID: "node-a", log: logr.Discard()}
+
+	id := nodeA.nvmeHostID(hostNQN)
+	// Pinned: a changed derivation gives every node a new host ID.
+	if id != "ec264679-f139-5da6-a536-b6d54011ee84" {
+		t.Errorf("nvmeHostID() = %s, want the pinned derived ID", id)
+	}
+	if again := nodeA.nvmeHostID(hostNQN); again != id {
+		t.Errorf("nvmeHostID() = %s then %s, want the same ID every time", id, again)
+	}
+	if other := nodeA.nvmeHostID(hostNQN + "-2"); other == id {
+		t.Errorf("two host NQNs on one node share host ID %s", id)
+	}
+	nodeB := &NVMeOFHandler{nodeID: "node-b", log: logr.Discard()}
+	if other := nodeB.nvmeHostID(hostNQN); other == id {
+		t.Errorf("two nodes share host ID %s", id)
+	}
+}
+
+func TestNVMeHostID_ReusesConnectedHostID(t *testing.T) {
+	const (
+		hostNQN = "nqn.2026-10.org.example:k8s:cluster1"
+		inUse   = "11111111-2222-3333-4444-555555555555"
+	)
+	fakeNVMeSysfs(t, map[string]map[string]string{
+		"nvme0": {"subsysnqn": "nqn.pcie"}, // a PCIe controller has no host attributes
+		"nvme1": {nvmeSysHostNQN: "nqn.2014-08.org.nvmexpress:uuid:other", nvmeSysHostID: "99999999-0000-0000-0000-000000000000"},
+		"nvme2": {nvmeSysHostNQN: hostNQN, nvmeSysHostID: inUse},
+	})
+	h := &NVMeOFHandler{nodeID: "node-a", log: logr.Discard()}
+
+	if got := h.nvmeHostID(hostNQN); got != inUse {
+		t.Errorf("nvmeHostID() = %s, want the connected controller's %s", got, inUse)
+	}
+	if got := h.nvmeHostID(hostNQN + "-2"); got == inUse {
+		t.Errorf("nvmeHostID() for an unconnected NQN = %s, want a derived ID", got)
+	}
+}
+
 func TestNVMeConnectArgs_WithDHCHAP(t *testing.T) {
 	calls := mockNVMeExec(t)
-	h := &NVMeOFHandler{log: logr.Discard()}
+	fakeNVMeSysfs(t, nil)
+	h := &NVMeOFHandler{nodeID: "node-a", log: logr.Discard()}
 
 	cfg := &NVMeOFConfig{
 		SubNQN:        "nqn.x:vol",
@@ -189,6 +255,7 @@ func TestNVMeConnectArgs_WithDHCHAP(t *testing.T) {
 		{"-s", "4420"},
 		{"-l", nvmeCtrlLossTmo},
 		{"--hostnqn", "nqn.host"},
+		{"--hostid", h.nvmeHostID("nqn.host")},
 		{"--dhchap-secret", "DHHC-1:01:key:"},
 		{"--dhchap-ctrl-secret", "DHHC-1:01:ctrl:"},
 	} {
@@ -208,7 +275,7 @@ func TestNVMeConnectArgs_NoAuth(t *testing.T) {
 	}
 
 	args := (*calls)[0].args
-	for _, flag := range []string{"--hostnqn", "--dhchap-secret", "--dhchap-ctrl-secret"} {
+	for _, flag := range []string{"--hostnqn", "--hostid", "--dhchap-secret", "--dhchap-ctrl-secret"} {
 		if hasArg(args, flag) {
 			t.Errorf("did not expect %s in no-auth args %v", flag, args)
 		}

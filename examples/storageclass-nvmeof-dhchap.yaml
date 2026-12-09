@@ -14,8 +14,9 @@ parameters:
   protocol: "nvmeof"
   compression: "LZ4"
   volblocksize: "16K"
-  # Host NQN authorized to access volumes in this StorageClass. The node passes
-  # this via `nvme connect --hostnqn`. Required when a DH-CHAP key is set.
+  # Host NQN authorized to access volumes in this StorageClass. Every node passes
+  # this via `nvme connect --hostnqn`, with a host ID of its own. Required when a
+  # DH-CHAP key is set.
   nvmeof.hostNQN: "nqn.2014-08.org.nvmexpress:uuid:0c468c4d-a385-47e0-8299-6e95aa8b1e3a"
   # DH-CHAP host key (DHHC-1 format). Note: for production, prefer not committing
   # secrets to StorageClasses in source control.

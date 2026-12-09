@@ -12,11 +12,21 @@ import (
 	"time"
 
 	"github.com/go-logr/logr"
+	"github.com/google/uuid"
 	"k8s.io/mount-utils"
 )
 
-// nvmeExecCommand runs nvme-cli / modprobe; overridable in tests.
-var nvmeExecCommand = exec.CommandContext
+var (
+	// nvmeExecCommand runs nvme-cli / modprobe; overridable in tests.
+	nvmeExecCommand = exec.CommandContext
+
+	// nvmeSysClassDir lists the node's NVMe controllers; overridable in tests.
+	nvmeSysClassDir = "/sys/class/nvme"
+
+	// nvmeHostIDNamespace is the UUIDv5 namespace for host IDs derived from a node
+	// name and a host NQN. Changing it changes every derived host ID.
+	nvmeHostIDNamespace = uuid.MustParse("c4e7f11c-b68c-43c0-9299-84d7f104cced")
+)
 
 const (
 	// nvmeConnectorExt is the connector-file extension for NVMe-oF volumes,
@@ -30,7 +40,9 @@ const (
 	// nvmeByIDPrefix is the udev by-id symlink prefix for a namespace UUID.
 	nvmeByIDPrefix = "/dev/disk/by-id/nvme-uuid."
 
-	nvmeSysClassDir = "/sys/class/nvme"
+	// Attributes of a fabrics controller in nvmeSysClassDir.
+	nvmeSysHostNQN = "hostnqn"
+	nvmeSysHostID  = "hostid"
 
 	nvmeDeviceWaitAttempts = 30
 	nvmeDeviceWaitInterval = 200 * time.Millisecond
@@ -40,6 +52,7 @@ const (
 type NVMeOFHandler struct {
 	mounter *mount.SafeFormatAndMount
 	resizer *mount.ResizeFs
+	nodeID  string
 	log     logr.Logger
 }
 
@@ -64,14 +77,15 @@ type nvmeConnectorInfo struct {
 	DevicePath    string `json:"devicePath"`
 }
 
-// NewNVMeOFHandler creates a new NVMe-oF protocol handler.
-func NewNVMeOFHandler(mounter *mount.SafeFormatAndMount, log logr.Logger) (*NVMeOFHandler, error) {
+// NewNVMeOFHandler creates a new NVMe-oF protocol handler for the node nodeID.
+func NewNVMeOFHandler(mounter *mount.SafeFormatAndMount, nodeID string, log logr.Logger) (*NVMeOFHandler, error) {
 	if err := os.MkdirAll(connectorDir, 0o750); err != nil {
 		return nil, fmt.Errorf("failed to create connector directory %s: %w", connectorDir, err)
 	}
 	return &NVMeOFHandler{
 		mounter: mounter,
 		resizer: mount.NewResizeFs(mounter.Exec),
+		nodeID:  nodeID,
 		log:     log,
 	}, nil
 }
@@ -188,7 +202,8 @@ func (h *NVMeOFHandler) connectAndDiscover(ctx context.Context, config *NVMeOFCo
 	return dev, nil
 }
 
-// nvmeConnect runs `nvme connect` with optional hostNQN and DH-CHAP secrets.
+// nvmeConnect runs `nvme connect` with an optional host NQN, the host ID that goes
+// with it, and DH-CHAP secrets.
 func (h *NVMeOFHandler) nvmeConnect(ctx context.Context, config *NVMeOFConfig) error {
 	args := []string{
 		"connect",
@@ -198,8 +213,11 @@ func (h *NVMeOFHandler) nvmeConnect(ctx context.Context, config *NVMeOFConfig) e
 		"-s", config.PortSvcID,
 		"-l", nvmeCtrlLossTmo,
 	}
+	// The kernel pairs each host ID with a single host NQN. Left to itself,
+	// nvme-cli sends either no host ID, so the kernel's default host's ID is used,
+	// or the machine's, the same for every host NQN; both collide with another NQN.
 	if config.HostNQN != "" {
-		args = append(args, "--hostnqn", config.HostNQN)
+		args = append(args, "--hostnqn", config.HostNQN, "--hostid", h.nvmeHostID(config.HostNQN))
 	}
 	if config.DHCHAPKey != "" {
 		args = append(args, "--dhchap-secret", config.DHCHAPKey)
@@ -213,6 +231,43 @@ func (h *NVMeOFHandler) nvmeConnect(ctx context.Context, config *NVMeOFConfig) e
 		return fmt.Errorf("nvme connect failed: %w (output: %s)", err, strings.TrimSpace(string(out)))
 	}
 	return nil
+}
+
+// nvmeHostID returns the host ID to connect as hostNQN with. The kernel rejects a
+// connect that pairs hostNQN with a different host ID than its existing
+// controllers use, so an ID already in use, from an earlier driver version or
+// anything else on the node, is kept. Otherwise the ID is derived from the node
+// name and hostNQN: the same across restarts, and different on every node and for
+// every host NQN.
+func (h *NVMeOFHandler) nvmeHostID(hostNQN string) string {
+	if id := nvmeHostIDInUse(hostNQN); id != "" {
+		h.log.V(LogLevelDebug).Info("Reusing the host ID the node already connects with", "hostNQN", hostNQN, "hostID", id)
+		return id
+	}
+	return uuid.NewSHA1(nvmeHostIDNamespace, []byte(h.nodeID+"\x00"+hostNQN)).String()
+}
+
+// nvmeHostIDInUse returns the host ID of a fabrics controller on the node that is
+// connected as hostNQN, or "" if there is none.
+func nvmeHostIDInUse(hostNQN string) string {
+	entries, err := os.ReadDir(nvmeSysClassDir)
+	if err != nil {
+		return ""
+	}
+	for _, e := range entries {
+		ctrl := filepath.Join(nvmeSysClassDir, e.Name())
+		// Only fabrics controllers have these attributes.
+		nqn, err := os.ReadFile(filepath.Join(ctrl, nvmeSysHostNQN))
+		if err != nil || strings.TrimSpace(string(nqn)) != hostNQN {
+			continue
+		}
+		if id, err := os.ReadFile(filepath.Join(ctrl, nvmeSysHostID)); err == nil {
+			if id := strings.TrimSpace(string(id)); id != "" {
+				return id
+			}
+		}
+	}
+	return ""
 }
 
 // nvmeDisconnect disconnects all controllers for a subsystem NQN. Safe because the

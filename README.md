@@ -258,7 +258,7 @@ NVMe-oF also uses the `volblocksize` parameter above. DH-CHAP authentication is 
 
 | Parameter | Description | Values |
 |-----------|-------------|--------|
-| `nvmeof.hostNQN` | Authorized host NQN (required for DH-CHAP) | `nqn.2014-08.org.nvmexpress:uuid:...` |
+| `nvmeof.hostNQN` | The only host NQN allowed to connect (required for DH-CHAP). Every node connects as it, each with its own host ID | `nqn.2014-08.org.nvmexpress:uuid:...` |
 | `nvmeof.dhchapKey` | DH-CHAP host key | `DHHC-1:00:...` |
 | `nvmeof.dhchapCtrlKey` | Mutual DH-CHAP controller key | `DHHC-1:00:...` |
 | `nvmeof.dhchapHash` | DH-CHAP hash (default `SHA-256`) | `SHA-256`, `SHA-384`, `SHA-512` |
