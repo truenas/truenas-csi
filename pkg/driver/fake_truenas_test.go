@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"regexp"
 	"strings"
 	"sync"
 	"testing"
@@ -20,7 +21,7 @@ import (
 // fakeTrueNAS is a stateful stand-in for the TrueNAS JSON-RPC API, enough of it
 // for the iSCSI controller paths: each "<collection>.create|query|update|delete"
 // method works on an in-memory collection of records, and query understands the
-// [[field, "=", value]] filters the client sends.
+// filters and select option the client sends.
 type fakeTrueNAS struct {
 	t      *testing.T
 	server *httptest.Server
@@ -149,16 +150,20 @@ func (f *fakeTrueNAS) handle(method string, params []any) (any, *client.RPCError
 		return nil, &client.RPCError{Code: -32001, Message: fmt.Sprintf("%v does not exist", params[0])}
 	case "query":
 		var filters []any
+		var options map[string]any
 		if len(params) > 0 {
 			filters, _ = params[0].([]any)
 		}
+		if len(params) > 1 {
+			options, _ = params[1].(map[string]any)
+		}
 		matched := []map[string]any{}
 		for _, record := range f.records[collection] {
-			if matches(record, filters) {
+			if f.matches(record, filters) {
 				matched = append(matched, record)
 			}
 		}
-		return matched, nil
+		return selectFields(matched, options), nil
 	case "update":
 		record := f.find(collection, params[0])
 		if record == nil {
@@ -249,7 +254,7 @@ func (f *fakeTrueNAS) clonesOf(snapshot string) []string {
 	return clones
 }
 
-func matches(record map[string]any, filters []any) bool {
+func (f *fakeTrueNAS) matches(record map[string]any, filters []any) bool {
 	for _, raw := range filters {
 		filter, _ := raw.([]any)
 		if len(filter) != 3 {
@@ -265,9 +270,38 @@ func matches(record map[string]any, filters []any) bool {
 			if !strings.HasPrefix(value, want) {
 				return false
 			}
+		case "$":
+			if !strings.HasSuffix(value, want) {
+				return false
+			}
+		case "~":
+			// TrueNAS matches the expression at the start of the value.
+			if ok, _ := regexp.MatchString("^(?:"+want+")", value); !ok {
+				return false
+			}
+		default:
+			f.t.Errorf("fake TrueNAS: unsupported filter operator %v", filter[1])
+			return false
 		}
 	}
 	return true
+}
+
+// selectFields keeps only the fields options selects, as TrueNAS does.
+func selectFields(records []map[string]any, options map[string]any) []map[string]any {
+	fields, _ := options["select"].([]any)
+	if len(fields) == 0 {
+		return records
+	}
+	selected := make([]map[string]any, 0, len(records))
+	for _, record := range records {
+		entry := map[string]any{}
+		for _, field := range fields {
+			entry[fmt.Sprint(field)] = record[fmt.Sprint(field)]
+		}
+		selected = append(selected, entry)
+	}
+	return selected
 }
 
 func (f *fakeTrueNAS) find(collection string, id any) map[string]any {

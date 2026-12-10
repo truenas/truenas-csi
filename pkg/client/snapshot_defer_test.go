@@ -42,9 +42,8 @@ func TestSnapshotQueries_LeaveOutPendingDestroy(t *testing.T) {
 	ctx := testContext(t)
 
 	for name, list := range map[string]func() ([]Snapshot, error){
-		"ListSnapshots":             func() ([]Snapshot, error) { return client.ListSnapshots(ctx, "tank/vol") },
-		"ListAllSnapshots":          func() ([]Snapshot, error) { return client.ListAllSnapshots(ctx) },
-		"ListSnapshotsByNamePrefix": func() ([]Snapshot, error) { return client.ListSnapshotsByNamePrefix(ctx, "") },
+		"ListSnapshots":    func() ([]Snapshot, error) { return client.ListSnapshots(ctx, "tank/vol") },
+		"ListAllSnapshots": func() ([]Snapshot, error) { return client.ListAllSnapshots(ctx) },
 	} {
 		snapshots, err := list()
 		assertNoError(t, err)
@@ -53,10 +52,10 @@ func TestSnapshotQueries_LeaveOutPendingDestroy(t *testing.T) {
 		}
 	}
 
-	// The query filter matches both here, so this checks the pending one is skipped.
-	found, err := client.FindSnapshotByName(ctx, "deleted")
+	mock.SetResponse(methodSnapshotQuery, MockResponse{Result: []Snapshot{pending}})
+	found, err := client.GetSnapshot(ctx, pending.ID)
 	assertNoError(t, err)
-	if found == nil || found.ID != live.ID {
-		t.Errorf("FindSnapshotByName() = %v, want the live snapshot, not the deleted one", found)
+	if found != nil {
+		t.Errorf("GetSnapshot(%s) = %v, want nil for a deleted snapshot", pending.ID, found)
 	}
 }

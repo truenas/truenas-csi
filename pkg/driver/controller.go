@@ -1914,35 +1914,41 @@ func (s *ControllerServer) CreateSnapshot(ctx context.Context, req *csi.CreateSn
 	snapshotName := SanitizeVolumeName(req.Name)
 	expectedSnapshotID := fmt.Sprintf("%s@%s", volInfo.DatasetPath, snapshotName)
 
-	// Check if a snapshot with this name already exists on ANY volume
-	// CSI requires snapshot names to be unique system-wide
-	existingSnapshot, err := s.driver.Client().FindSnapshotByName(ctx, snapshotName)
+	// A retry of a snapshot already cut on the source volume returns it.
+	existingSnapshot, err := s.driver.Client().GetSnapshot(ctx, expectedSnapshotID)
 	if err != nil {
-		s.driver.Log().V(LogLevelDebug).Info("Error finding snapshot by name, continuing", "name", snapshotName, "error", err)
+		return nil, status.Errorf(codes.Internal, "failed to look for snapshot %s: %v", expectedSnapshotID, err)
 	}
 	if existingSnapshot != nil {
-		// A snapshot with this name exists somewhere
-		if existingSnapshot.ID == expectedSnapshotID {
-			// Snapshot exists on the requested source volume - return it (idempotent)
-			s.driver.Log().V(LogLevelDebug).Info("Snapshot already exists on source volume", "snapshotId", existingSnapshot.ID)
-			return &csi.CreateSnapshotResponse{
-				Snapshot: &csi.Snapshot{
-					SnapshotId:     existingSnapshot.ID,
-					SourceVolumeId: req.SourceVolumeId,
-					CreationTime:   timestamppb.Now(),
-					ReadyToUse:     true,
-					SizeBytes:      volInfo.CapacityBytes,
-				},
-			}, nil
+		s.driver.Log().V(LogLevelDebug).Info("Snapshot already exists on source volume", "snapshotId", existingSnapshot.ID)
+		return &csi.CreateSnapshotResponse{
+			Snapshot: &csi.Snapshot{
+				SnapshotId:     existingSnapshot.ID,
+				SourceVolumeId: req.SourceVolumeId,
+				CreationTime:   timestamppb.Now(),
+				ReadyToUse:     true,
+				SizeBytes:      volInfo.CapacityBytes,
+			},
+		}, nil
+	}
+
+	// CSI requires snapshot names to be unique across volumes.
+	ids, err := s.driver.Client().FindSnapshotIDsByName(ctx, snapshotName)
+	if err != nil {
+		return nil, status.Errorf(codes.Internal, "failed to look for snapshots named %s: %v", snapshotName, err)
+	}
+	for _, id := range ids {
+		// The source volume's own snapshot of that name is pending destruction,
+		// since the lookup above did not return it; creating it again fails below.
+		if id == expectedSnapshotID {
+			continue
 		}
-		// Snapshot with this name exists on a DIFFERENT volume
 		s.driver.Log().V(LogLevelDebug).Info("Snapshot name already exists on different volume",
 			"requestedName", snapshotName,
-			"existingSnapshotId", existingSnapshot.ID,
+			"existingSnapshotId", id,
 			"requestedSourceVolume", req.SourceVolumeId)
 		return nil, status.Errorf(codes.AlreadyExists,
-			"snapshot name %s already exists on a different source volume (existing: %s)",
-			req.Name, existingSnapshot.Dataset)
+			"snapshot name %s already exists on a different source volume (existing: %s)", req.Name, id)
 	}
 
 	// Create the new snapshot
@@ -2023,41 +2029,22 @@ func (s *ControllerServer) ListSnapshots(ctx context.Context, req *csi.ListSnaps
 	// If snapshot ID is specified, look up that specific snapshot
 	if req.SnapshotId != "" {
 		// Snapshot ID format: dataset@snapshotname (e.g., tank/pvc-123@snap-456)
-		parts := strings.SplitN(req.SnapshotId, "@", 2)
-		if len(parts) == 2 {
-			datasetPath := parts[0]
-			snapshotName := parts[1]
-
-			snapshots, err := s.driver.Client().ListSnapshots(ctx, datasetPath)
+		datasetPath, _, found := strings.Cut(req.SnapshotId, "@")
+		if found {
+			snap, err := s.driver.Client().GetSnapshot(ctx, req.SnapshotId)
 			if err != nil {
-				// Return empty list if dataset doesn't exist
-				s.driver.Log().V(LogLevelDebug).Info("Failed to list snapshots for dataset", "dataset", datasetPath, "error", err)
+				s.driver.Log().V(LogLevelDebug).Info("Failed to look up snapshot", "snapshotId", req.SnapshotId, "error", err)
 				return &csi.ListSnapshotsResponse{Entries: entries}, nil
 			}
-
-			s.driver.Log().V(LogLevelDebug).Info("Looking for snapshot", "requestedId", req.SnapshotId, "datasetPath", datasetPath,
-				"snapshotName", snapshotName, "foundSnapshots", len(snapshots))
-
-			for _, snap := range snapshots {
-				s.driver.Log().V(LogLevelDebug).Info("Comparing snapshot", "snapId", snap.ID, "snapName", snap.Name,
-					"requestedId", req.SnapshotId, "requestedName", snapshotName)
-
-				// Compare by ID or by name (TrueNAS may format ID differently)
-				if snap.ID == req.SnapshotId || snap.Name == snapshotName {
-					// Derive source volume ID from dataset path
-					sourceVolumeId := datasetPath
-					entry := &csi.ListSnapshotsResponse_Entry{
-						Snapshot: &csi.Snapshot{
-							SnapshotId:     snap.ID,
-							SourceVolumeId: sourceVolumeId,
-							CreationTime:   timestamppb.Now(),
-							ReadyToUse:     true,
-						},
-					}
-					entries = append(entries, entry)
-					s.driver.Log().V(LogLevelDebug).Info("Found matching snapshot", "snapshotId", snap.ID)
-					break
-				}
+			if snap != nil {
+				entries = append(entries, &csi.ListSnapshotsResponse_Entry{
+					Snapshot: &csi.Snapshot{
+						SnapshotId:     snap.ID,
+						SourceVolumeId: datasetPath,
+						CreationTime:   timestamppb.Now(),
+						ReadyToUse:     true,
+					},
+				})
 			}
 		}
 		return &csi.ListSnapshotsResponse{Entries: entries}, nil

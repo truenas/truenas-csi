@@ -126,12 +126,27 @@ func TestSweepCloneSnapshots(t *testing.T) {
 	cloneGone := seedSnapshot(f, "tank/pvc-src", cloneSnapshotPrefix+"a-1", "")
 	cloneLives := seedSnapshot(f, "tank/pvc-src", cloneSnapshotPrefix+"b-1", "tank/pvc-b")
 	user := seedSnapshot(f, "tank/pvc-src", "snapshot-1", "")
+	// One this version already deleted, waiting for its clone to go.
+	alreadyDeleted := seedSnapshot(f, "tank/pvc-src", cloneSnapshotPrefix+"c-1", "tank/pvc-c")
+	if _, err := s.DeleteSnapshot(context.Background(), &csi.DeleteSnapshotRequest{SnapshotId: alreadyDeleted}); err != nil {
+		t.Fatalf("DeleteSnapshot() = %v", err)
+	}
+	f.mu.Lock()
+	f.calls = nil
+	f.mu.Unlock()
 
 	s.sweepCloneSnapshots(context.Background())
 
-	for id, want := range map[string]string{cloneGone: "gone", cloneLives: "pending", user: "live"} {
+	for id, want := range map[string]string{cloneGone: "gone", cloneLives: "pending", user: "live", alreadyDeleted: "pending"} {
 		if got := snapshotState(f, id); got != want {
 			t.Errorf("%s is %s after the sweep, want %s", id, got, want)
+		}
+	}
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	for _, call := range f.calls {
+		if call.method == "pool.snapshot.delete" && call.params[0] == alreadyDeleted {
+			t.Errorf("the sweep deleted %s again", alreadyDeleted)
 		}
 	}
 }

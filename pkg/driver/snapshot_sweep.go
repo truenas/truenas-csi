@@ -61,16 +61,26 @@ func (s *ControllerServer) sweepCloneSnapshots(ctx context.Context) {
 	s.cloneSnapshotMu.Lock()
 	defer s.cloneSnapshotMu.Unlock()
 
-	snapshots, err := s.driver.Client().ListSnapshotsByNamePrefix(ctx, cloneSnapshotPrefix)
+	ids, err := s.driver.Client().FindSnapshotIDsByNamePrefix(ctx, cloneSnapshotPrefix)
 	if err != nil {
 		s.driver.Log().Error(err, "Failed to look for leftover clone snapshots")
 		return
 	}
 
 	var deleted int
-	for _, snapshot := range snapshots {
-		if err := s.driver.Client().DeleteSnapshot(ctx, snapshot.ID); err != nil {
-			s.driver.Log().Error(err, "Failed to delete a leftover clone snapshot", "snapshot", snapshot.ID)
+	for _, id := range ids {
+		// The search includes snapshots already deleted and waiting for their
+		// clone to go, which need nothing more.
+		snapshot, err := s.driver.Client().GetSnapshot(ctx, id)
+		if err != nil {
+			s.driver.Log().Error(err, "Failed to look up a leftover clone snapshot", "snapshot", id)
+			continue
+		}
+		if snapshot == nil {
+			continue
+		}
+		if err := s.driver.Client().DeleteSnapshot(ctx, id); err != nil {
+			s.driver.Log().Error(err, "Failed to delete a leftover clone snapshot", "snapshot", id)
 			continue
 		}
 		deleted++

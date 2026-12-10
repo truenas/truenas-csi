@@ -3,6 +3,8 @@ package client
 import (
 	"encoding/json"
 	"errors"
+	"regexp"
+	"strings"
 	"testing"
 )
 
@@ -928,39 +930,94 @@ func TestCloneSnapshot_Success(t *testing.T) {
 	assertEqual(t, dataset.ID, "tank/clone")
 }
 
-func TestFindSnapshotByName_Success(t *testing.T) {
-	mock := NewMockTrueNASServer()
-	defer mock.Close()
-
-	mock.SetResponse(methodSnapshotQuery, MockResponse{
-		Result: []Snapshot{
-			MockSnapshot("tank/vol1@mysnap", "tank/vol1", "mysnap"),
-		},
-	})
-
-	client := connectTestClient(t, mock)
-
-	snap, err := client.FindSnapshotByName(testContext(t), "mysnap")
-
-	assertNoError(t, err)
-	assertNotNil(t, snap)
-	assertEqual(t, snap.Name, "mysnap")
+// snapshotQueryParams returns the filters and options of the only snapshot query
+// mock received, as JSON.
+func snapshotQueryParams(t *testing.T, mock *MockTrueNASServer) (filters, options string) {
+	t.Helper()
+	requests := mock.GetRequestsByMethod(methodSnapshotQuery)
+	assertLen(t, requests, 1)
+	var params []json.RawMessage
+	assertNoError(t, json.Unmarshal(requests[0].Params, &params))
+	assertLen(t, params, 2)
+	return string(params[0]), string(params[1])
 }
 
-func TestFindSnapshotByName_NotFound(t *testing.T) {
+// TrueNAS looks up a single snapshot directly for an id filter.
+func TestGetSnapshot(t *testing.T) {
 	mock := NewMockTrueNASServer()
 	defer mock.Close()
-
 	mock.SetResponse(methodSnapshotQuery, MockResponse{
-		Result: []Snapshot{},
+		Result: []Snapshot{MockSnapshot("tank/vol1@mysnap", "tank/vol1", "mysnap")},
 	})
-
 	client := connectTestClient(t, mock)
 
-	snap, err := client.FindSnapshotByName(testContext(t), "nonexistent")
+	snap, err := client.GetSnapshot(testContext(t), "tank/vol1@mysnap")
+	assertNoError(t, err)
+	assertNotNil(t, snap)
+	assertEqual(t, snap.ID, "tank/vol1@mysnap")
 
+	filters, _ := snapshotQueryParams(t, mock)
+	assertEqual(t, filters, `[["id","=","tank/vol1@mysnap"]]`)
+}
+
+func TestGetSnapshot_NotFound(t *testing.T) {
+	mock := NewMockTrueNASServer()
+	defer mock.Close()
+	mock.SetResponse(methodSnapshotQuery, MockResponse{Result: []Snapshot{}})
+	client := connectTestClient(t, mock)
+
+	snap, err := client.GetSnapshot(testContext(t), "tank/vol1@missing")
 	assertNoError(t, err)
 	assertNil(t, snap)
+}
+
+// A search across datasets must ask for names only and filter on the name field:
+// anything else makes TrueNAS 25.10 read every property of every snapshot.
+func TestFindSnapshotIDsByName_NamesOnly(t *testing.T) {
+	mock := NewMockTrueNASServer()
+	defer mock.Close()
+	mock.SetResponse(methodSnapshotQuery, MockResponse{
+		Result: []map[string]any{{"name": "tank/vol1@mysnap"}, {"name": "tank/vol2@mysnap"}},
+	})
+	client := connectTestClient(t, mock)
+
+	ids, err := client.FindSnapshotIDsByName(testContext(t), "mysnap")
+	assertNoError(t, err)
+	assertEqual(t, strings.Join(ids, ","), "tank/vol1@mysnap,tank/vol2@mysnap")
+
+	filters, options := snapshotQueryParams(t, mock)
+	assertEqual(t, filters, `[["name","$","@mysnap"]]`)
+	assertEqual(t, options, `{"select":["name"]}`)
+}
+
+func TestFindSnapshotIDsByNamePrefix_NamesOnly(t *testing.T) {
+	mock := NewMockTrueNASServer()
+	defer mock.Close()
+	mock.SetResponse(methodSnapshotQuery, MockResponse{Result: []map[string]any{}})
+	client := connectTestClient(t, mock)
+
+	_, err := client.FindSnapshotIDsByNamePrefix(testContext(t), "csi-clone-")
+	assertNoError(t, err)
+
+	filters, options := snapshotQueryParams(t, mock)
+	assertEqual(t, options, `{"select":["name"]}`)
+	var parsed [][]string
+	assertNoError(t, json.Unmarshal([]byte(filters), &parsed))
+	assertLen(t, parsed, 1)
+	assertEqual(t, parsed[0][0], "name")
+	assertEqual(t, parsed[0][1], "~")
+	// TrueNAS matches the expression at the start of the ID, like this does.
+	re := regexp.MustCompile("^(?:" + parsed[0][2] + ")")
+	for id, want := range map[string]bool{
+		"tank/vol@csi-clone-pvc-1-123":    true,
+		"tank/k8s/vol@csi-clone-x":        true,
+		"tank/vol@snapshot-csi-clone-1":   false,
+		"tank/csi-clone-vol@snapshot-abc": false,
+	} {
+		if got := re.MatchString(id); got != want {
+			t.Errorf("filter %q matches %s = %v, want %v", parsed[0][2], id, got, want)
+		}
+	}
 }
 
 func TestListAllSnapshots_Success(t *testing.T) {
