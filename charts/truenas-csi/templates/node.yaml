@@ -83,9 +83,6 @@ spec:
             - name: modules-dir
               mountPath: /lib/modules
               readOnly: true
-            - name: iscsi-dir
-              mountPath: /etc/iscsi
-              mountPropagation: Bidirectional
             - name: iscsi-lib
               mountPath: /var/lib/iscsi
               mountPropagation: Bidirectional
@@ -157,10 +154,6 @@ spec:
         - name: modules-dir
           hostPath:
             path: /lib/modules
-            type: Directory
-        - name: iscsi-dir
-          hostPath:
-            path: /etc/iscsi
             type: Directory
         - name: iscsi-lib
           hostPath:
