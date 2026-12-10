@@ -3,6 +3,7 @@ package client
 import (
 	"context"
 	"fmt"
+	"regexp"
 	"slices"
 	"strconv"
 	"strings"
@@ -1223,30 +1224,59 @@ func (c *Client) ListSnapshots(ctx context.Context, dataset string) ([]Snapshot,
 	return snapshots, nil
 }
 
-// FindSnapshotByName searches for a snapshot by name across all datasets.
-// The name parameter is the snapshot name (part after @), not the full snapshot ID.
-// Returns the first matching snapshot or nil if not found.
-func (c *Client) FindSnapshotByName(ctx context.Context, name string) (*Snapshot, error) {
-	// Use snapshot_name filter to search by the name part
-	snapshots, err := c.querySnapshots(ctx, [][]any{{"snapshot_name", "=", name}})
+// GetSnapshot returns the snapshot id (dataset@name), or nil if there is none or
+// it was deleted with its destroy deferred. TrueNAS looks up a single id directly,
+// without reading the other snapshots on the system.
+func (c *Client) GetSnapshot(ctx context.Context, id string) (*Snapshot, error) {
+	snapshots, err := c.querySnapshots(ctx, [][]any{{"id", "=", id}})
 	if err != nil {
-		return nil, fmt.Errorf("failed to find snapshot by name: %w", err)
+		return nil, fmt.Errorf("failed to look up snapshot %s: %w", id, err)
 	}
-
 	if len(snapshots) == 0 {
 		return nil, nil
 	}
 	return &snapshots[0], nil
 }
 
-// ListSnapshotsByNamePrefix returns the snapshots, across all datasets, whose name
-// (the part after @) starts with prefix.
-func (c *Client) ListSnapshotsByNamePrefix(ctx context.Context, prefix string) ([]Snapshot, error) {
-	snapshots, err := c.querySnapshots(ctx, [][]any{{"snapshot_name", "^", prefix}})
+// FindSnapshotIDsByName returns the IDs (dataset@name) of the snapshots, on any
+// dataset, whose name (the part after @) is name.
+func (c *Client) FindSnapshotIDsByName(ctx context.Context, name string) ([]string, error) {
+	ids, err := c.snapshotIDs(ctx, [][]any{{"name", "$", "@" + name}})
 	if err != nil {
-		return nil, fmt.Errorf("failed to list snapshots named %s*: %w", prefix, err)
+		return nil, fmt.Errorf("failed to find snapshots named %s: %w", name, err)
 	}
-	return snapshots, nil
+	return ids, nil
+}
+
+// FindSnapshotIDsByNamePrefix returns the IDs (dataset@name) of the snapshots, on
+// any dataset, whose name (the part after @) starts with prefix.
+func (c *Client) FindSnapshotIDsByNamePrefix(ctx context.Context, prefix string) ([]string, error) {
+	// The ~ operator matches a regular expression at the start of the ID.
+	ids, err := c.snapshotIDs(ctx, [][]any{{"name", "~", ".*@" + regexp.QuoteMeta(prefix)}})
+	if err != nil {
+		return nil, fmt.Errorf("failed to find snapshots named %s*: %w", prefix, err)
+	}
+	return ids, nil
+}
+
+// snapshotIDs returns the IDs of the snapshots matching filters on the name
+// field. It asks for names only, which TrueNAS lists without reading any
+// snapshot's properties; a filter on any other field reads every property of every
+// snapshot on the system first, which takes tens of seconds with thousands of
+// snapshots. Without properties, snapshots pending destruction cannot be told
+// apart, so they are included.
+func (c *Client) snapshotIDs(ctx context.Context, filters [][]any) ([]string, error) {
+	var snapshots []struct {
+		Name string `json:"name"`
+	}
+	if err := c.Call(ctx, methodSnapshotQuery, []any{filters, &QueryOptions{Select: []string{"name"}}}, &snapshots); err != nil {
+		return nil, err
+	}
+	ids := make([]string, 0, len(snapshots))
+	for _, s := range snapshots {
+		ids = append(ids, s.Name)
+	}
+	return ids, nil
 }
 
 // ListAllSnapshots returns all snapshots across all datasets.
