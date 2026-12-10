@@ -16,9 +16,17 @@ const (
 	// appliance, or one of many after a node restart, can outlast.
 	iscsiLoginTimeout = 30 * time.Second
 
-	// iscsiadmTimeout bounds the iscsiadm calls that only touch the node's own
-	// state: listing sessions and writing the node record.
-	iscsiadmTimeout = 10 * time.Second
+	// iscsiadmDBLockWait is how long iscsiadm waits for the lock on the node's iSCSI
+	// database before it gives up with ISCSI_ERR_IDBM, naming the lock file.
+	iscsiadmDBLockWait = 30 * time.Second
+
+	// iscsiadmTimeout bounds the iscsiadm calls that touch the node's own state:
+	// listing sessions, writing and deleting node records, and logging out. It
+	// outlasts iscsiadm's wait for the database lock, so a lock that is never
+	// released is reported by iscsiadm rather than cut short, and iscsiadm is never
+	// killed while it may hold the lock: the lock is a file, and killing its holder
+	// leaves it behind, which fails every later write to the database.
+	iscsiadmTimeout = iscsiadmDBLockWait + 10*time.Second
 
 	// iscsiDefaultIface is the iSCSI interface csi-lib-iscsi uses when none is set.
 	iscsiDefaultIface = "default"
@@ -29,6 +37,16 @@ const (
 	// iscsiadmExitSessionExists is iscsiadm's ISCSI_ERR_SESS_EXISTS: the node is
 	// already logged in to the target.
 	iscsiadmExitSessionExists = 15
+
+	// iscsiadmExitDBFailure is iscsiadm's ISCSI_ERR_IDBM: the node's iSCSI database
+	// could not be read or written.
+	iscsiadmExitDBFailure = 6
+
+	// iscsiDBFailureHint names the usual causes of a database failure, which
+	// iscsiadm's own message often does not.
+	iscsiDBFailureHint = "the node's iSCSI database is usually blocked by a lock file left by an iscsiadm that was killed " +
+		"(/run/lock/iscsi/lock.write) or by a file directly under /var/lib/iscsi/nodes, where only directories belong; " +
+		"move it aside on the node once no iscsiadm is running"
 )
 
 // ensureISCSISession logs the node in to the volume's target, unless a session to
@@ -39,7 +57,7 @@ const (
 func (h *ISCSIHandler) ensureISCSISession(ctx context.Context, config *ISCSIConfig, loginTimeout time.Duration) error {
 	exists, err := iscsiSessionExists(ctx, config.TargetIQN)
 	if err != nil {
-		return fmt.Errorf("failed to list iSCSI sessions: %w", withCommandOutput(err))
+		return fmt.Errorf("failed to list iSCSI sessions: %w", iscsiadmError(err))
 	}
 	if exists {
 		h.log.V(LogLevelDebug).Info("iSCSI session already up", "iqn", config.TargetIQN)
@@ -52,12 +70,12 @@ func (h *ISCSIHandler) ensureISCSISession(ctx context.Context, config *ISCSIConf
 	// -o new replaces a record an earlier attempt left, so the settings below always
 	// start from scratch.
 	if _, err := runISCSIAdm(ctx, iscsiadmTimeout, append(node, "-I", iscsiDefaultIface, "-o", "new")...); err != nil {
-		return fmt.Errorf("failed to create the iSCSI node record for %s: %w", config.TargetIQN, withCommandOutput(err))
+		return fmt.Errorf("failed to create the iSCSI node record for %s: %w", config.TargetIQN, iscsiadmError(err))
 	}
 	if chap := sessionCHAPArgs(config); chap != nil {
 		if _, err := runISCSIAdm(ctx, iscsiadmTimeout, append(append(node, "-o", "update"), chap...)...); err != nil {
 			// The arguments hold the CHAP secrets, so the error leaves them out.
-			return fmt.Errorf("failed to set the CHAP credentials on the iSCSI node record for %s: %w", config.TargetIQN, withCommandOutput(err))
+			return fmt.Errorf("failed to set the CHAP credentials on the iSCSI node record for %s: %w", config.TargetIQN, iscsiadmError(err))
 		}
 	}
 
@@ -72,7 +90,7 @@ func (h *ISCSIHandler) ensureISCSISession(ctx context.Context, config *ISCSIConf
 	case isISCSIExitCode(err, iscsiadmExitSessionExists):
 		// A login still running from an earlier attempt finished in the meantime.
 	case err != nil:
-		return fmt.Errorf("iSCSI login to %s at %s failed after %s: %w", config.TargetIQN, portal, elapsed, withCommandOutput(err))
+		return fmt.Errorf("iSCSI login to %s at %s failed after %s: %w", config.TargetIQN, portal, elapsed, iscsiadmError(err))
 	}
 
 	h.log.V(LogLevelDebug).Info("Logged in to iSCSI target", "iqn", config.TargetIQN, "portal", portal, "took", elapsed.String())

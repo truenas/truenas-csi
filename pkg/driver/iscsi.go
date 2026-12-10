@@ -214,7 +214,7 @@ func (h *ISCSIHandler) Stage(ctx context.Context, req *StageRequest) (*StageResu
 	h.log.V(LogLevelDebug).Info("Connecting to iSCSI target", "portal", config.TargetPortal, "iqn", config.TargetIQN, "lun", config.LUN)
 	devicePath, err := iscsilib.Connect(*connector)
 	if err != nil {
-		return nil, fmt.Errorf("failed to connect to iSCSI target %s at %s: %w", config.TargetIQN, config.TargetPortal, withCommandOutput(err))
+		return nil, fmt.Errorf("failed to connect to iSCSI target %s at %s: %w", config.TargetIQN, config.TargetPortal, iscsiadmError(err))
 	}
 
 	h.log.V(LogLevelDebug).Info("iSCSI connected", "device", devicePath)
@@ -348,10 +348,12 @@ func (h *ISCSIHandler) cleanupISCSISession(volumeID string) error {
 }
 
 // logoutISCSITarget logs out of every portal of a target and drops its node
-// database entry. csi-lib-iscsi's Disconnect helper does the same work but discards
-// every error and gives the caller no way to tell a completed logout from a failed
-// one, so its finer-grained calls are used directly here. Overridable in tests.
+// database entry. csi-lib-iscsi has calls for both, but they give iscsiadm a fixed
+// 3 seconds, which a logout from a slow or briefly unreachable portal can outlast,
+// and kill it when time is up, which can leave the database locked. Overridable in
+// tests.
 var logoutISCSITarget = func(targetIQN string, portals []string) error {
+	ctx := context.Background()
 	for _, portal := range portals {
 		// Node records are keyed by portal address; matching without the port
 		// covers records written for a non-default port.
@@ -359,13 +361,15 @@ var logoutISCSITarget = func(targetIQN string, portals []string) error {
 		if h, _, err := net.SplitHostPort(portal); err == nil {
 			host = h
 		}
-		if err := iscsilib.Logout(targetIQN, host); err != nil && !isNoISCSIObjectsFound(err) {
-			return fmt.Errorf("logout from portal %s failed: %w", portal, withCommandOutput(err))
+		_, err := runISCSIAdm(ctx, iscsiadmTimeout, "-m", "node", "-T", targetIQN, "-p", host, "-u")
+		if err != nil && !isNoISCSIObjectsFound(err) {
+			return fmt.Errorf("logout from portal %s failed: %w", portal, iscsiadmError(err))
 		}
 	}
 
-	if err := iscsilib.DeleteDBEntry(targetIQN); err != nil && !isNoISCSIObjectsFound(err) {
-		return fmt.Errorf("removing the node database entry failed: %w", withCommandOutput(err))
+	_, err := runISCSIAdm(ctx, iscsiadmTimeout, "-m", "node", "-T", targetIQN, "-o", "delete")
+	if err != nil && !isNoISCSIObjectsFound(err) {
+		return fmt.Errorf("removing the node database entry failed: %w", iscsiadmError(err))
 	}
 	return nil
 }
@@ -384,6 +388,16 @@ func withCommandOutput(err error) error {
 	var exitErr *exec.ExitError
 	if errors.As(err, &exitErr) && len(exitErr.Stderr) > 0 {
 		return fmt.Errorf("%w: %s", err, strings.TrimSpace(string(exitErr.Stderr)))
+	}
+	return err
+}
+
+// iscsiadmError is withCommandOutput for iscsiadm, adding the usual causes when
+// the node's iSCSI database failed.
+func iscsiadmError(err error) error {
+	err = withCommandOutput(err)
+	if isISCSIExitCode(err, iscsiadmExitDBFailure) {
+		return fmt.Errorf("%w (%s)", err, iscsiDBFailureHint)
 	}
 	return err
 }
