@@ -46,15 +46,17 @@ func TestNodeConnectorDirIsHostBacked(t *testing.T) {
 // install iscsiadm anywhere but /usr/sbin (Talos uses /usr/local/sbin) fail every
 // iSCSI login with a bare exit 127.
 // Every iscsiadm call goes through the postStart shim, which runs the host's
-// iscsiadm against the host's own /etc/iscsi, so the node pod has no use for that
-// directory. Requiring it kept the node pod from starting wherever kubelet cannot
-// see it, as on Talos, or iSCSI is not installed.
-func TestNodeDoesNotMountHostISCSIConfig(t *testing.T) {
-	const hostISCSIConfigDir = "/etc/iscsi"
-
+// iscsiadm against the host's own /etc/iscsi and /var/lib/iscsi, so the node pod
+// has no use for either directory. Requiring /etc/iscsi kept the node pod from
+// starting wherever kubelet cannot see it, as on Talos, or iSCSI is not installed,
+// and mounting /var/lib/iscsi created it on hosts that never use iSCSI.
+func TestNodeDoesNotMountHostISCSIDirs(t *testing.T) {
 	for _, v := range buildNodeVolumes() {
-		if v.HostPath != nil && v.HostPath.Path == hostISCSIConfigDir {
-			t.Errorf("node volume %q mounts the host's %s", v.Name, hostISCSIConfigDir)
+		if v.HostPath == nil {
+			continue
+		}
+		if p := v.HostPath.Path; p == "/etc/iscsi" || p == "/var/lib/iscsi" {
+			t.Errorf("node volume %q mounts the host's %s", v.Name, p)
 		}
 	}
 }
