@@ -14,24 +14,43 @@ import (
 
 // slowISCSIAdm is a stand-in iscsiadm on PATH with just enough state for a login:
 // a login takes loginDelay and exits with loginExit, and a session exists once one
-// has succeeded (exit 0 or 15). Every call is recorded, one line each.
+// has succeeded (exit 0 or 15). A logout takes logoutDelay and exits with
+// logoutExit. A call exiting 6 prints iscsiadm's database failure. Every call is
+// recorded, one line each.
 type slowISCSIAdm struct {
-	dir        string
-	loginDelay string // seconds, as sleep takes them
-	loginExit  int
-	updateExit int
+	dir         string
+	loginDelay  string // seconds, as sleep takes them
+	loginExit   int
+	logoutDelay string
+	logoutExit  int
+	newExit     int
+	updateExit  int
+	deleteExit  int
 }
 
 func (f slowISCSIAdm) install(t *testing.T) {
 	t.Helper()
+	logoutDelay := f.logoutDelay
+	if logoutDelay == "" {
+		logoutDelay = "0"
+	}
 	script := `#!/bin/sh
 dir="` + f.dir + `"
 echo "$@" >> "$dir/calls"
+finish() {
+  if [ "$1" = 6 ]; then echo 'iscsiadm: Could not execute operation on all records: encountered iSCSI database failure' >&2; fi
+  exit "$1"
+}
 case "$*" in
   *"-m iface"*) echo 'iface.transport_name = tcp' ;;
   *"-m session"*)
     if [ -f "$dir/session" ]; then cat "$dir/session"; else echo 'iscsiadm: No active sessions.' >&2; exit 21; fi ;;
-  *"-o update"*) exit ` + strconv.Itoa(f.updateExit) + ` ;;
+  *"-o new"*) finish ` + strconv.Itoa(f.newExit) + ` ;;
+  *"-o update"*) finish ` + strconv.Itoa(f.updateExit) + ` ;;
+  *"-o delete"*) finish ` + strconv.Itoa(f.deleteExit) + ` ;;
+  *" -u")
+    sleep ` + logoutDelay + `
+    finish ` + strconv.Itoa(f.logoutExit) + ` ;;
   *" -l"*)
     sleep ` + f.loginDelay + `
     code=` + strconv.Itoa(f.loginExit) + `
@@ -156,6 +175,75 @@ func TestEnsureISCSISession_Failures(t *testing.T) {
 			t.Errorf("ensureISCSISession() with the session already up = %v, want success", err)
 		}
 	})
+}
+
+// csi-lib-iscsi gave a logout a fixed 3 seconds and killed iscsiadm when they ran
+// out, which a logout from a slow or briefly unreachable portal outlasts.
+func TestLogoutISCSITarget_OutlastsTheLibraryLimit(t *testing.T) {
+	f := slowISCSIAdm{dir: t.TempDir(), loginDelay: "0", logoutDelay: "4"}
+	f.install(t)
+
+	if err := logoutISCSITarget(connectTestIQN, []string{connectTestPortal}); err != nil {
+		t.Fatalf("logoutISCSITarget() with a 4-second logout = %v", err)
+	}
+	want := []string{
+		"-m node -T " + connectTestIQN + " -p 10.0.0.1 -u",
+		"-m node -T " + connectTestIQN + " -o delete",
+	}
+	if got := f.calls(t); strings.Join(got, "\n") != strings.Join(want, "\n") {
+		t.Errorf("calls:\n%s\nwant:\n%s", strings.Join(got, "\n"), strings.Join(want, "\n"))
+	}
+}
+
+func TestLogoutISCSITarget_NothingToLogOut(t *testing.T) {
+	f := slowISCSIAdm{dir: t.TempDir(), loginDelay: "0", logoutExit: iscsiadmExitNoObjsFound, deleteExit: iscsiadmExitNoObjsFound}
+	f.install(t)
+
+	if err := logoutISCSITarget(connectTestIQN, []string{connectTestPortal}); err != nil {
+		t.Errorf("logoutISCSITarget() with no session or record = %v, want success", err)
+	}
+}
+
+// A node iSCSI database iscsiadm cannot write fails every later stage and unstage
+// on the node, and iscsiadm's own message does not say why.
+func TestISCSIDatabaseFailure_NamesTheUsualCauses(t *testing.T) {
+	for name, tc := range map[string]struct {
+		f   slowISCSIAdm
+		run func() error
+	}{
+		"stage": {
+			f: slowISCSIAdm{loginDelay: "0", newExit: iscsiadmExitDBFailure},
+			run: func() error {
+				return (&ISCSIHandler{log: logr.Discard()}).ensureISCSISession(context.Background(), loginTestConfig(), iscsiLoginTimeout)
+			},
+		},
+		"unstage": {
+			f:   slowISCSIAdm{loginDelay: "0", deleteExit: iscsiadmExitDBFailure},
+			run: func() error { return logoutISCSITarget(connectTestIQN, []string{connectTestPortal}) },
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			tc.f.dir = t.TempDir()
+			tc.f.install(t)
+			err := tc.run()
+			if err == nil {
+				t.Fatal("got no error from a failed iSCSI database")
+			}
+			for _, want := range []string{"encountered iSCSI database failure", "/run/lock/iscsi/lock.write", "/var/lib/iscsi/nodes"} {
+				if !strings.Contains(err.Error(), want) {
+					t.Errorf("error %q does not mention %q", err, want)
+				}
+			}
+		})
+	}
+}
+
+// iscsiadm has to be left to report a database lock it cannot get, rather than be
+// killed first: killing it while it holds the lock leaves the lock behind.
+func TestISCSIAdmTimeout_OutlastsTheDatabaseLockWait(t *testing.T) {
+	if iscsiadmTimeout <= iscsiadmDBLockWait {
+		t.Errorf("iscsiadmTimeout = %s, want more than iscsiadm's %s wait for the database lock", iscsiadmTimeout, iscsiadmDBLockWait)
+	}
 }
 
 func TestEnsureISCSISession_CHAP(t *testing.T) {
