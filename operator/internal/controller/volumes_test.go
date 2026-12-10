@@ -45,6 +45,20 @@ func TestNodeConnectorDirIsHostBacked(t *testing.T) {
 // up on PATH. Naming an absolute path makes execvp skip the search, so hosts that
 // install iscsiadm anywhere but /usr/sbin (Talos uses /usr/local/sbin) fail every
 // iSCSI login with a bare exit 127.
+// Every iscsiadm call goes through the postStart shim, which runs the host's
+// iscsiadm against the host's own /etc/iscsi, so the node pod has no use for that
+// directory. Requiring it kept the node pod from starting wherever kubelet cannot
+// see it, as on Talos, or iSCSI is not installed.
+func TestNodeDoesNotMountHostISCSIConfig(t *testing.T) {
+	const hostISCSIConfigDir = "/etc/iscsi"
+
+	for _, v := range buildNodeVolumes() {
+		if v.HostPath != nil && v.HostPath.Path == hostISCSIConfigDir {
+			t.Errorf("node volume %q mounts the host's %s", v.Name, hostISCSIConfigDir)
+		}
+	}
+}
+
 func TestNodePostStartResolvesHostISCSIAdmOnPath(t *testing.T) {
 	command := buildNodePostStartCommand()
 	if len(command) != 3 {

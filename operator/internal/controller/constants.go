@@ -111,7 +111,6 @@ const (
 	VolumeKubeletDir      = "kubelet-dir"
 	VolumeDeviceDir       = "device-dir"
 	VolumeModulesDir      = "modules-dir"
-	VolumeISCSIDir        = "iscsi-dir"
 	VolumeISCSILib        = "iscsi-lib"
 	VolumeConnectorDir    = "connector-dir"
 	VolumeHostRoot        = "host-root"
@@ -125,7 +124,6 @@ const (
 	HostPathKubeletDir      = "/var/lib/kubelet"
 	HostPathDeviceDir       = "/dev"
 	HostPathModulesDir      = "/lib/modules"
-	HostPathISCSIDir        = "/etc/iscsi"
 	HostPathISCSILib        = "/var/lib/iscsi"
 	// HostPathConnectorDir keeps the driver's per-volume connector files on the
 	// node. They record which protocol and target each staged volume uses, and
