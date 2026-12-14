@@ -142,6 +142,25 @@ func TestResolveVolumeName(t *testing.T) {
 		}
 	})
 
+	t.Run("deterministic template with prefix and suffix", func(t *testing.T) {
+		name, det, err := resolveVolumeName("pvc-abc123", map[string]string{
+			paramNameTemplate: "{{ .PVCNamespace }}-{{ .PVCName }}",
+			paramPVCNamespace: "postgresql",
+			paramPVCName:      "pgdata",
+			paramNamePrefix:   "k8s-",
+			paramNameSuffix:   "-vol",
+		})
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		if !det {
+			t.Errorf("expected deterministic=true, got false")
+		}
+		if name != "k8s-postgresql-pgdata-vol" {
+			t.Errorf("got %q, want %q", name, "k8s-postgresql-pgdata-vol")
+		}
+	})
+
 	t.Run("deterministic template rejects path traversal", func(t *testing.T) {
 		_, _, err := resolveVolumeName("pvc-abc123", map[string]string{
 			paramNameTemplate: "{{ .PVCNamespace }}/../{{ .PVCName }}",
