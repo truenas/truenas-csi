@@ -199,6 +199,10 @@ For a TrueNAS certificate issued by a private CA, see
 | `compression` | ZFS compression algorithm | `OFF`, `LZ4`, `GZIP[-1\|-9]`, `ZSTD[-1..-9]`, `ZLE`, `LZJB` |
 | `sync` | ZFS sync mode | `STANDARD`, `ALWAYS`, `DISABLED` |
 | `sparse` | Thin-provision the ZVOL (iSCSI/NVMe-oF); default `false` | `true`, `false` |
+| `nameTemplate` | Optional Go template for deterministic volume dataset/ZVOL names (fields: `.PVCNamespace`, `.PVCName`, `.PVName`; requires `--extra-create-metadata` on `csi-provisioner`, which the Helm chart enables by default) | e.g. `{{ .PVCNamespace }}-{{ .PVCName }}` or `{{ .PVCNamespace }}/{{ .PVCName }}` |
+| `namePrefix` | Optional prefix prepended to volume names | string |
+| `nameSuffix` | Optional suffix appended to volume names | string |
+| `adoptExisting` | Allow `CreateVolume` with `nameTemplate` to adopt a compatible pre-existing TrueNAS dataset/ZVOL (e.g. after a cluster rebuild); default `false` | `true`, `false` |
 
 Delete-time behavior (optional): `forceDelete` (`true`/`false`) forces removal of
 busy resources; `deleteExtentsWithTarget` (`true`/`false`, default `true`) removes
