@@ -140,7 +140,7 @@ func (s *ControllerServer) createISCSIAuth(ctx context.Context, a iscsiAccess) (
 // ensureISCSITarget returns the volume's target, creating it with the requested
 // access control or bringing an existing one up to it. A target left behind by an
 // interrupted CreateVolume must not end up weaker than one created in one pass.
-func (s *ControllerServer) ensureISCSITarget(ctx context.Context, volumeID, name string, portalID int, a iscsiAccess) (*client.ISCSITarget, error) {
+func (s *ControllerServer) ensureISCSITarget(ctx context.Context, volumeID, name string, portalID int, a iscsiAccess, parameters map[string]string) (*client.ISCSITarget, error) {
 	target, err := s.driver.Client().GetISCSITargetByName(ctx, name)
 	if err == nil {
 		return target, s.enforceISCSIAccess(ctx, volumeID, target, portalID, a)
@@ -153,7 +153,7 @@ func (s *ControllerServer) ensureISCSITarget(ctx context.Context, volumeID, name
 	if err != nil {
 		return nil, err
 	}
-	target, err = s.driver.Client().CreateISCSITargetWithGroup(ctx, name, fmt.Sprintf("CSI volume %s", volumeID), group)
+	target, err = s.driver.Client().CreateISCSITargetWithGroup(ctx, name, formatVolumeComment(volumeID, parameters), group)
 	if err != nil {
 		undo()
 		return nil, fmt.Errorf("failed to create iSCSI target: %w", err)
