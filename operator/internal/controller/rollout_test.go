@@ -34,9 +34,9 @@ func rolloutTestCR() *csiv1alpha1.TrueNASCSI {
 func TestHashWorkloadConfigFollowsEveryConfigMapKey(t *testing.T) {
 	apiKey := []byte("1-abcdef")
 	base := configMapData(rolloutTestCR())
-	baseHash := hashWorkloadConfig(base, apiKey, nil)
+	baseHash := hashWorkloadConfig(base, apiKey, nil, nil)
 
-	if again := hashWorkloadConfig(configMapData(rolloutTestCR()), apiKey, nil); again != baseHash {
+	if again := hashWorkloadConfig(configMapData(rolloutTestCR()), apiKey, nil, nil); again != baseHash {
 		t.Fatalf("hash of an unchanged configuration moved: %s then %s", baseHash, again)
 	}
 
@@ -44,7 +44,7 @@ func TestHashWorkloadConfigFollowsEveryConfigMapKey(t *testing.T) {
 		t.Run(key, func(t *testing.T) {
 			changed := maps.Clone(base)
 			changed[key] += "-changed"
-			if hashWorkloadConfig(changed, apiKey, nil) == baseHash {
+			if hashWorkloadConfig(changed, apiKey, nil, nil) == baseHash {
 				t.Errorf("changing %q did not change the hash", key)
 			}
 		})
@@ -53,8 +53,22 @@ func TestHashWorkloadConfigFollowsEveryConfigMapKey(t *testing.T) {
 
 func TestHashWorkloadConfigFollowsAPIKey(t *testing.T) {
 	config := configMapData(rolloutTestCR())
-	if hashWorkloadConfig(config, []byte("1-old"), nil) == hashWorkloadConfig(config, []byte("1-new"), nil) {
+	if hashWorkloadConfig(config, []byte("1-old"), nil, nil) == hashWorkloadConfig(config, []byte("1-new"), nil, nil) {
 		t.Error("rotating the API key did not change the hash")
+	}
+}
+
+func TestHashWorkloadConfigFollowsUsername(t *testing.T) {
+	config := configMapData(rolloutTestCR())
+	apiKey := []byte("1-key")
+	without := hashWorkloadConfig(config, apiKey, nil, nil)
+	alice := hashWorkloadConfig(config, apiKey, []byte("alice"), nil)
+	bob := hashWorkloadConfig(config, apiKey, []byte("bob"), nil)
+	if without == alice || alice == bob {
+		t.Error("setting or changing the username did not change the hash")
+	}
+	if hashWorkloadConfig(config, apiKey, []byte{}, nil) != without {
+		t.Error("an empty username changed the hash, which would roll existing pods")
 	}
 }
 
@@ -63,7 +77,7 @@ func TestHashWorkloadConfigFollowsAPIKey(t *testing.T) {
 func TestHashWorkloadConfigSeparatesValues(t *testing.T) {
 	a := map[string]string{"iscsiPortal": "x\nnfsServer=y", "nfsServer": "z"}
 	b := map[string]string{"iscsiPortal": "x", "nfsServer": "y\nnfsServer=z"}
-	if hashWorkloadConfig(a, nil, nil) == hashWorkloadConfig(b, nil, nil) {
+	if hashWorkloadConfig(a, nil, nil, nil) == hashWorkloadConfig(b, nil, nil, nil) {
 		t.Error("two different configurations hashed the same")
 	}
 }
@@ -156,9 +170,9 @@ func TestRequestsForCredentialsSecret(t *testing.T) {
 func TestHashWorkloadConfigFollowsCABundle(t *testing.T) {
 	config := configMapData(rolloutTestCR())
 	apiKey := []byte("1-abcdef")
-	without := hashWorkloadConfig(config, apiKey, nil)
-	first := hashWorkloadConfig(config, apiKey, []byte("-----BEGIN CERTIFICATE-----\nfirst"))
-	second := hashWorkloadConfig(config, apiKey, []byte("-----BEGIN CERTIFICATE-----\nsecond"))
+	without := hashWorkloadConfig(config, apiKey, nil, nil)
+	first := hashWorkloadConfig(config, apiKey, nil, []byte("-----BEGIN CERTIFICATE-----\nfirst"))
+	second := hashWorkloadConfig(config, apiKey, nil, []byte("-----BEGIN CERTIFICATE-----\nsecond"))
 
 	if first == without || second == without || first == second {
 		t.Errorf("hashes without a bundle, with one and with another: %s, %s, %s; want all different", without, first, second)

@@ -31,6 +31,11 @@ const (
 	// TrueNAS API key.
 	CredentialsSecretKey = "api-key"
 
+	// CredentialsUsernameKey is the optional key in the credentials Secret that
+	// holds the username of the API key's owner. With it the driver logs in with
+	// auth.login_ex instead of the deprecated auth.login_with_api_key.
+	CredentialsUsernameKey = "username"
+
 	// ConfigHashAnnotation is set on the CSI pod templates to a hash of the
 	// configuration their containers read from the environment, so that changing
 	// that configuration rolls the pods.

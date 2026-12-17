@@ -49,7 +49,17 @@ const (
 
 	// API methods called directly by the client
 	methodCorePing            = "core.ping"
-	methodAuthLoginWithAPIKey = "auth.login_with_api_key"
+	methodAuthLoginEx         = "auth.login_ex"
+	methodAuthLoginWithAPIKey = "auth.login_with_api_key" // deprecated since TrueNAS 26
+
+	// auth.login_ex mechanism and response types
+	authMechanismAPIKeyPlain = "API_KEY_PLAIN"
+	authRespSuccess          = "SUCCESS"
+	authRespAuthErr          = "AUTH_ERR"
+	authRespDenied           = "DENIED"
+	authRespExpired          = "EXPIRED"
+	authRespOTPRequired      = "OTP_REQUIRED"
+	authRespRedirect         = "REDIRECT"
 
 	// Logging verbosity levels (for logr.Logger.V())
 	// V(0) - Always logged (critical errors, startup/shutdown)
@@ -72,6 +82,7 @@ var (
 type Config struct {
 	URL                string
 	APIKey             string
+	Username           string // API key owner; if set, log in with auth.login_ex
 	TLSConfig          *tls.Config
 	InsecureSkipVerify bool
 	CallTimeout        time.Duration
@@ -239,6 +250,10 @@ type Client struct {
 	// reconnects counts successful reconnections, for the driver's metrics.
 	reconnects atomic.Uint64
 
+	// legacyAuthWarned makes the deprecated login warning appear once, not on
+	// every reconnect.
+	legacyAuthWarned atomic.Bool
+
 	// apiVersionPinned ensures the API version is resolved/verified only once.
 	apiVersionPinned atomic.Bool
 
@@ -378,37 +393,9 @@ func (c *Client) dial(ctx context.Context) error {
 	authCtx, authCancel := context.WithTimeout(ctx, c.config.CallTimeout)
 	defer authCancel()
 
-	authReq := request{
-		ID:      c.nextID.Add(1),
-		Method:  methodAuthLoginWithAPIKey,
-		Params:  []string{c.config.APIKey},
-		JSONRPC: jsonRPCVersion,
-	}
-
-	if err = wsjson.Write(authCtx, conn, authReq); err != nil {
+	if err = c.authenticate(authCtx, conn); err != nil {
 		conn.Close(websocket.StatusNormalClosure, "")
-		c.log.Error(err, "TrueNAS auth write error")
-		return &ConnectionError{Op: "write", Err: err}
-	}
-
-	var authResp response
-	if err = wsjson.Read(authCtx, conn, &authResp); err != nil {
-		conn.Close(websocket.StatusNormalClosure, "")
-		c.log.Error(err, "TrueNAS auth read error")
-		return &ConnectionError{Op: "read", Err: err}
-	}
-
-	if authResp.Error != nil {
-		conn.Close(websocket.StatusNormalClosure, "")
-		c.log.Error(nil, "TrueNAS authentication error", "error", authResp.Error)
-		return authResp.Error
-	}
-
-	var ok bool
-	if err = json.Unmarshal(authResp.Result, &ok); err != nil || !ok {
-		conn.Close(websocket.StatusNormalClosure, "")
-		c.log.Error(nil, "TrueNAS authentication rejected")
-		return ErrAuthFailed
+		return err
 	}
 
 	connDone := make(chan struct{})
@@ -422,6 +409,88 @@ func (c *Client) dial(ctx context.Context) error {
 	go c.pingLoop(conn, connDone)
 
 	c.log.Info("Connected to TrueNAS")
+	return nil
+}
+
+// authenticate logs in on a freshly dialed connection, before readLoop starts.
+// It uses auth.login_ex when a username is configured and the deprecated
+// auth.login_with_api_key otherwise.
+func (c *Client) authenticate(ctx context.Context, conn *websocket.Conn) error {
+	if c.config.Username == "" {
+		if c.legacyAuthWarned.CompareAndSwap(false, true) {
+			c.log.Info("Logging in with auth.login_with_api_key, which is deprecated since TrueNAS 26; set TRUENAS_USERNAME to the API key owner to use auth.login_ex")
+		}
+		var ok bool
+		if err := c.authCall(ctx, conn, methodAuthLoginWithAPIKey, []string{c.config.APIKey}, &ok); err != nil {
+			return err
+		}
+		if !ok {
+			c.log.Error(nil, "TrueNAS authentication rejected")
+			return ErrAuthFailed
+		}
+		return nil
+	}
+
+	params := []any{map[string]any{
+		"mechanism":     authMechanismAPIKeyPlain,
+		"username":      c.config.Username,
+		"api_key":       c.config.APIKey,
+		"login_options": map[string]any{"user_info": false},
+	}}
+	var result struct {
+		ResponseType string `json:"response_type"`
+	}
+	if err := c.authCall(ctx, conn, methodAuthLoginEx, params, &result); err != nil {
+		return err
+	}
+	switch result.ResponseType {
+	case authRespSuccess:
+		return nil
+	case authRespAuthErr, authRespDenied:
+		c.log.Error(nil, "TrueNAS authentication rejected", "responseType", result.ResponseType, "username", c.config.Username)
+		return fmt.Errorf("%w: %s", ErrAuthFailed, result.ResponseType)
+	case authRespExpired:
+		c.log.Error(nil, "TrueNAS API key has expired", "username", c.config.Username)
+		return fmt.Errorf("%w: API key expired", ErrAuthFailed)
+	case authRespOTPRequired:
+		c.log.Error(nil, "TrueNAS requires a one-time password for this login, which the driver cannot provide", "username", c.config.Username)
+		return fmt.Errorf("%w: one-time password required", ErrAuthFailed)
+	case authRespRedirect:
+		c.log.Error(nil, "TrueNAS redirected the login to another controller; point the driver at the active controller", "url", c.config.URL)
+		return fmt.Errorf("%w: login redirected to another controller", ErrAuthFailed)
+	default:
+		c.log.Error(nil, "Unexpected TrueNAS authentication response", "responseType", result.ResponseType)
+		return fmt.Errorf("%w: unexpected response type %q", ErrAuthFailed, result.ResponseType)
+	}
+}
+
+// authCall sends one authentication request and decodes its result. It reads
+// and writes the connection directly, as no readLoop is running yet.
+func (c *Client) authCall(ctx context.Context, conn *websocket.Conn, method string, params, result any) error {
+	req := request{
+		ID:      c.nextID.Add(1),
+		Method:  method,
+		Params:  params,
+		JSONRPC: jsonRPCVersion,
+	}
+	if err := wsjson.Write(ctx, conn, req); err != nil {
+		c.log.Error(err, "TrueNAS auth write error")
+		return &ConnectionError{Op: "write", Err: err}
+	}
+
+	var resp response
+	if err := wsjson.Read(ctx, conn, &resp); err != nil {
+		c.log.Error(err, "TrueNAS auth read error")
+		return &ConnectionError{Op: "read", Err: err}
+	}
+	if resp.Error != nil {
+		c.log.Error(nil, "TrueNAS authentication error", "method", method, "error", resp.Error)
+		return resp.Error
+	}
+	if err := json.Unmarshal(resp.Result, result); err != nil {
+		c.log.Error(err, "Malformed TrueNAS authentication response", "method", method)
+		return fmt.Errorf("%w: malformed %s response", ErrAuthFailed, method)
+	}
 	return nil
 }
 

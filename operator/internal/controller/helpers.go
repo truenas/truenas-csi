@@ -18,6 +18,7 @@ func buildTrueNASEnvVars(csi *csiv1alpha1.TrueNASCSI) []corev1.EnvVar {
 		fieldRefEnvVar("NODE_ID", "spec.nodeName"),
 		configMapEnvVar("TRUENAS_URL", ConfigMapName, "truenasURL", false),
 		secretEnvVar("TRUENAS_API_KEY", csi.Spec.CredentialsSecret, CredentialsSecretKey),
+		optionalSecretEnvVar("TRUENAS_USERNAME", csi.Spec.CredentialsSecret, CredentialsUsernameKey),
 		configMapEnvVar("TRUENAS_DEFAULT_POOL", ConfigMapName, "defaultPool", false),
 		configMapEnvVar("TRUENAS_NFS_SERVER", ConfigMapName, "nfsServer", true),
 		configMapEnvVar("TRUENAS_ISCSI_PORTAL", ConfigMapName, "iscsiPortal", true),
@@ -62,6 +63,14 @@ func secretEnvVar(name, secretName, key string) corev1.EnvVar {
 			},
 		},
 	}
+}
+
+// optionalSecretEnvVar creates an environment variable from a Secret key that
+// may be missing, in which case the variable is left unset
+func optionalSecretEnvVar(name, secretName, key string) corev1.EnvVar {
+	env := secretEnvVar(name, secretName, key)
+	env.ValueFrom.SecretKeyRef.Optional = ptr.To(true)
+	return env
 }
 
 // SidecarConfig defines the configuration for building a sidecar container

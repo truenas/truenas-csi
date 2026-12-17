@@ -148,6 +148,10 @@ metadata:
 type: Opaque
 stringData:
   api-key: "your-api-key"
+  # Username of the API key's owner. Optional, but recommended: with it the
+  # driver logs in with auth.login_ex instead of auth.login_with_api_key, which
+  # is deprecated since TrueNAS 26.
+  # username: "your-username"
 
 ---
 # ConfigMap for driver configuration
@@ -219,6 +223,12 @@ spec:
                 secretKeyRef:
                   name: truenas-api-credentials
                   key: api-key
+            - name: TRUENAS_USERNAME
+              valueFrom:
+                secretKeyRef:
+                  name: truenas-api-credentials
+                  key: username
+                  optional: true
             - name: TRUENAS_DEFAULT_POOL
               valueFrom:
                 configMapKeyRef:
@@ -445,6 +455,12 @@ spec:
                 secretKeyRef:
                   name: truenas-api-credentials
                   key: api-key
+            - name: TRUENAS_USERNAME
+              valueFrom:
+                secretKeyRef:
+                  name: truenas-api-credentials
+                  key: username
+                  optional: true
             - name: TRUENAS_DEFAULT_POOL
               valueFrom:
                 configMapKeyRef:
