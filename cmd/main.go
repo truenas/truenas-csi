@@ -127,6 +127,9 @@ func loadEnvConfig(config *driver.DriverConfig) error {
 		config.TrueNASAPIKey = val
 	}
 
+	// Optional: the owner of the API key, for auth.login_ex.
+	config.TrueNASUsername = os.Getenv("TRUENAS_USERNAME")
+
 	if val := os.Getenv("TRUENAS_DEFAULT_POOL"); val == "" {
 		return fmt.Errorf("TRUENAS_DEFAULT_POOL is missing")
 	} else {

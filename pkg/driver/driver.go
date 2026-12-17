@@ -286,6 +286,7 @@ type DriverConfig struct {
 
 	TrueNASURL      string
 	TrueNASAPIKey   string
+	TrueNASUsername string // API key owner, for auth.login_ex; optional
 	TrueNASInsecure bool
 	// TrueNASCABundle is a PEM file of CA certificates to trust for the TrueNAS
 	// API in addition to the system's, for a certificate from a private CA.
@@ -398,6 +399,7 @@ func NewDriver(config *DriverConfig) (*Driver, error) {
 	cfg := client.Config{
 		URL:          config.TrueNASURL,
 		APIKey:       config.TrueNASAPIKey,
+		Username:     config.TrueNASUsername,
 		TLSConfig:    tlsConfig,
 		Logger:       config.Logger,
 		CallObserver: metrics.RecordAPICall,

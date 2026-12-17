@@ -38,6 +38,12 @@ type MockTrueNASServer struct {
 
 	// apiKey is the expected API key for authentication
 	apiKey string
+	// username is the expected API key owner for auth.login_ex
+	username string
+	// loginExResponseType, if set, overrides the auth.login_ex response_type
+	loginExResponseType string
+	// authRequests records the authentication calls, which are not in requests
+	authRequests []RecordedRequest
 
 	// mu protects responses and requests
 	mu sync.RWMutex
@@ -64,6 +70,7 @@ func newMockTrueNASServer(start func(http.Handler) *httptest.Server) *MockTrueNA
 	m := &MockTrueNASServer{
 		responses: make(map[string]MockResponse),
 		apiKey:    "test-api-key",
+		username:  "csi-user",
 	}
 
 	server := start(http.HandlerFunc(m.handleWebSocket))
@@ -79,6 +86,20 @@ func (m *MockTrueNASServer) SetAPIKey(key string) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	m.apiKey = key
+}
+
+// SetLoginExResponseType makes auth.login_ex answer with the given response_type.
+func (m *MockTrueNASServer) SetLoginExResponseType(responseType string) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.loginExResponseType = responseType
+}
+
+// AuthRequests returns the authentication calls received so far.
+func (m *MockTrueNASServer) AuthRequests() []RecordedRequest {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	return append([]RecordedRequest(nil), m.authRequests...)
 }
 
 // SetAuthFailure sets whether authentication should fail.
@@ -172,16 +193,16 @@ func (m *MockTrueNASServer) handleWebSocket(w http.ResponseWriter, r *http.Reque
 			return
 		}
 
-		// Record the request (except auth)
-		if req.Method != "auth.login_with_api_key" {
-			m.mu.Lock()
-			paramsJSON, _ := json.Marshal(req.Params)
-			m.requests = append(m.requests, RecordedRequest{
-				Method: req.Method,
-				Params: paramsJSON,
-			})
-			m.mu.Unlock()
+		// Record the request (auth calls separately)
+		m.mu.Lock()
+		paramsJSON, _ := json.Marshal(req.Params)
+		recorded := RecordedRequest{Method: req.Method, Params: paramsJSON}
+		if req.Method == "auth.login_with_api_key" || req.Method == "auth.login_ex" {
+			m.authRequests = append(m.authRequests, recorded)
+		} else {
+			m.requests = append(m.requests, recorded)
 		}
+		m.mu.Unlock()
 
 		// Generate response
 		resp := m.generateResponse(req)
@@ -219,6 +240,32 @@ func (m *MockTrueNASServer) generateResponse(req request) response {
 			}
 		}
 		resp.Result, _ = json.Marshal(false)
+		return resp
+	}
+
+	// Handle auth.login_ex with the API_KEY_PLAIN mechanism
+	if req.Method == "auth.login_ex" {
+		if m.authFailure {
+			resp.Error = &RPCError{Code: -1, Message: "Authentication failed"}
+			return resp
+		}
+		var params []struct {
+			Mechanism string `json:"mechanism"`
+			Username  string `json:"username"`
+			APIKey    string `json:"api_key"`
+		}
+		responseType := "AUTH_ERR"
+		if paramsBytes, err := json.Marshal(req.Params); err == nil {
+			if err := json.Unmarshal(paramsBytes, &params); err == nil && len(params) == 1 &&
+				params[0].Mechanism == "API_KEY_PLAIN" && params[0].Username == m.username &&
+				params[0].APIKey == m.apiKey {
+				responseType = "SUCCESS"
+			}
+		}
+		if m.loginExResponseType != "" {
+			responseType = m.loginExResponseType
+		}
+		resp.Result, _ = json.Marshal(map[string]any{"response_type": responseType})
 		return resp
 	}
 

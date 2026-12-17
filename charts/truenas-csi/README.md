@@ -33,6 +33,8 @@ helm install truenas-csi truenas-csi/truenas-csi \
 | `truenas.apiKey` | `""` | API key. Required unless `truenas.existingSecret` is set |
 | `truenas.existingSecret` | `""` | Name of a Secret you manage instead, for example one produced by ExternalSecrets or Sealed Secrets |
 | `truenas.existingSecretKey` | `api-key` | Key inside that Secret holding the API key |
+| `truenas.username` | `""` | Username of the API key's owner. Recommended: with it the driver logs in with `auth.login_ex` instead of the deprecated `auth.login_with_api_key`. Ignored when `truenas.existingSecret` is set |
+| `truenas.existingSecretUsernameKey` | `username` | Key inside `truenas.existingSecret` holding the username. Optional |
 | `truenas.nfsServer` | `""` | NFS server address. Derived from `truenas.url` when empty |
 | `truenas.iscsiPortal` | `""` | iSCSI portal `host:port`. Derived from `truenas.url` when empty |
 | `truenas.nvmeofPortal` | `""` | NVMe-oF portal `host:port`. Derived from `truenas.url` when empty |

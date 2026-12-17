@@ -49,7 +49,7 @@ func TestProxyConfigMapData(t *testing.T) {
 		}
 	}
 
-	if hashWorkloadConfig(r.desiredConfigMapData(off), nil, nil) == hashWorkloadConfig(got, nil, nil) {
+	if hashWorkloadConfig(r.desiredConfigMapData(off), nil, nil, nil) == hashWorkloadConfig(got, nil, nil, nil) {
 		t.Error("turning on useClusterProxy did not change the config hash, so the pods would not pick it up")
 	}
 }

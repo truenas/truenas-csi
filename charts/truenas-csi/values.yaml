@@ -35,6 +35,13 @@ truenas:
   existingSecret: ""
   # Key inside existingSecret that holds the API key.
   existingSecretKey: api-key
+  # Username of the API key's owner. With it the driver logs in with
+  # auth.login_ex; without it, with auth.login_with_api_key, which is deprecated
+  # since TrueNAS 26. Used only when existingSecret is empty, like apiKey.
+  username: ""
+  # Key inside existingSecret that holds the username. Optional: a Secret
+  # without it falls back to the deprecated login.
+  existingSecretUsernameKey: username
 
 # Outbound HTTP proxy for the driver's connection to the TrueNAS API, for clusters
 # whose egress has to go through one. Empty connects directly. With a proxy set,

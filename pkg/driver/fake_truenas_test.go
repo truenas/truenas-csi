@@ -107,6 +107,8 @@ func (f *fakeTrueNAS) handle(method string, params []any) (any, *client.RPCError
 	switch method {
 	case "auth.login_with_api_key":
 		return true, nil
+	case "auth.login_ex":
+		return map[string]any{"response_type": "SUCCESS"}, nil
 	case "core.ping":
 		return "pong", nil
 	}

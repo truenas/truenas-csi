@@ -236,7 +236,9 @@ spec:
   # Required: TrueNAS WebSocket URL
   truenasURL: "wss://truenas.example.com/api/current"
 
-  # Required: Name of secret containing api-key
+  # Required: Name of secret containing api-key, and optionally username (the
+  # API key's owner, so the driver logs in with auth.login_ex instead of the
+  # deprecated auth.login_with_api_key)
   credentialsSecret: "truenas-credentials"
 
   # Required: Default ZFS pool for provisioning
