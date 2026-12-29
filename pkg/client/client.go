@@ -6,8 +6,10 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"math/rand/v2"
 	"net/http"
 	"net/url"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -30,8 +32,11 @@ const (
 	defaultReconnectMax          = 60 * time.Second
 	defaultReconnectFactor       = 2.0
 	defaultReconnectPollInterval = 100 * time.Millisecond
-	defaultMaxConcurrentCalls    = 4
-	jsonRPCVersion               = "2.0"
+	// pingAttempts is how many pings in a row may go unanswered before the client
+	// takes the connection for lost.
+	pingAttempts              = 3
+	defaultMaxConcurrentCalls = 4
+	jsonRPCVersion            = "2.0"
 
 	// WebSocket read limit - TrueNAS can return large JSON responses for list operations
 	// Default is 32KB which is too small for datasets/snapshots with many entries
@@ -66,6 +71,10 @@ var (
 	ErrClosed                = errors.New("truenas: client closed")
 	ErrNotFound              = errors.New("truenas: resource not found")
 	ErrUnsupportedAPIVersion = errors.New("truenas: required API version not supported by server")
+	// ErrOutcomeUnknown means the connection was lost after a call that changes
+	// something was sent and before TrueNAS answered, so it may or may not have
+	// taken effect. It is not sent again: that could do it twice.
+	ErrOutcomeUnknown = errors.New("truenas: connection lost before TrueNAS answered; the call may or may not have taken effect")
 )
 
 // Config holds configuration for the TrueNAS client.
@@ -478,6 +487,12 @@ func (c *Client) pingLoop(conn *websocket.Conn, done chan struct{}) {
 		case <-done:
 			return
 		case <-ticker.C:
+		}
+
+		// A ping a busy TrueNAS answers late does not drop the connection, which
+		// would fail every call in flight on it: the client pings again at once, and
+		// gives up only when pingAttempts in a row go unanswered.
+		for attempt := 1; ; attempt++ {
 			// Ping with an API call rather than a WebSocket protocol ping: a protocol
 			// ping keeps the socket alive but never exercises the session, so an
 			// expired session would go unnoticed until a user request failed. This
@@ -488,7 +503,7 @@ func (c *Client) pingLoop(conn *websocket.Conn, done chan struct{}) {
 
 			if err == nil {
 				c.log.V(logLevelDebug).Info("TrueNAS ping successful")
-				continue
+				break
 			}
 
 			select {
@@ -497,10 +512,14 @@ func (c *Client) pingLoop(conn *websocket.Conn, done chan struct{}) {
 			default:
 			}
 
+			if errors.Is(err, context.DeadlineExceeded) && attempt < pingAttempts {
+				c.log.V(logLevelInfo).Info("TrueNAS did not answer a ping in time, pinging again", "attempt", attempt)
+				continue
+			}
 			if IsNotAuthenticatedError(err) {
 				c.log.Info("TrueNAS session is no longer authenticated, reconnecting to re-authenticate")
 			} else {
-				c.log.V(logLevelInfo).Info("TrueNAS ping failed - connection lost", "error", err)
+				c.log.V(logLevelInfo).Info("TrueNAS ping failed - connection lost", "error", err, "attempts", attempt)
 			}
 			c.handleDisconnect(conn)
 			return
@@ -559,10 +578,13 @@ func (c *Client) reconnectLoop() {
 	maxAttempts := c.config.MaxReconnectAttempts
 
 	for {
+		// Waiting between half and all of the backoff keeps clients that lost
+		// TrueNAS together, after a restart for instance, from all coming back at
+		// once.
 		select {
 		case <-c.done:
 			return
-		case <-time.After(delay):
+		case <-time.After(delay/2 + rand.N(delay/2+1)):
 		}
 
 		if c.closed.Load() || c.Connected() {
@@ -659,7 +681,7 @@ func (c *Client) Call(ctx context.Context, method string, params, result any) er
 // The caller's context deadline bounds the total time including retries.
 func (c *Client) call(ctx context.Context, method string, params, result any) error {
 	if err := c.callSem.Acquire(ctx, 1); err != nil {
-		return ErrNotConnected
+		return fmt.Errorf("waiting for one of the %d calls to TrueNAS in flight to finish: %w", c.config.MaxConcurrentCalls, err)
 	}
 	defer c.callSem.Release(1)
 
@@ -682,8 +704,13 @@ func (c *Client) call(ctx context.Context, method string, params, result any) er
 			return nil
 		}
 
-		// Retry on transient connection errors
+		// Retry on transient connection errors, unless the call reached TrueNAS and
+		// changes something: TrueNAS may have done it, and doing it again could fail
+		// or do it twice.
 		if c.isRetryableError(err) {
+			if !errors.Is(err, errNotSent) && !readOnlyMethod(method) {
+				return fmt.Errorf("%s: %w", method, ErrOutcomeUnknown)
+			}
 			c.log.V(logLevelInfo).Info("Retrying after connection loss", "method", method)
 			if waitErr := c.waitForConnection(ctx); waitErr != nil {
 				return err // Return original error if we can't reconnect in time
@@ -723,7 +750,7 @@ func (c *Client) waitForConnection(ctx context.Context) error {
 	for {
 		select {
 		case <-ctx.Done():
-			return ErrNotConnected
+			return fmt.Errorf("%w: %w", ErrNotConnected, ctx.Err())
 		case <-c.done:
 			return ErrClosed
 		case <-ticker.C:
@@ -732,6 +759,20 @@ func (c *Client) waitForConnection(ctx context.Context) error {
 			}
 		}
 	}
+}
+
+// errNotSent marks a call whose request never reached TrueNAS, which is safe to send
+// again whatever it does.
+var errNotSent = errors.New("request not sent")
+
+// readOnlyMethodSuffixes end the names of the TrueNAS methods that change nothing,
+// so sending one again after its answer was lost is safe.
+var readOnlyMethodSuffixes = []string{".query", ".get_instance", ".config", ".list", ".get_jobs", ".ping"}
+
+func readOnlyMethod(method string) bool {
+	return slices.ContainsFunc(readOnlyMethodSuffixes, func(suffix string) bool {
+		return strings.HasSuffix(method, suffix)
+	})
 }
 
 // isRetryableError returns true for transient connection errors that should be retried.
@@ -772,12 +813,15 @@ func (c *Client) callOn(ctx context.Context, conn *websocket.Conn, method string
 	defer c.pending.Delete(id)
 
 	if err := wsjson.Write(ctx, conn, req); err != nil {
-		return &ConnectionError{Op: "write", Err: err}
+		return &ConnectionError{Op: "write", Err: fmt.Errorf("%w: %w", errNotSent, err)}
 	}
 
 	select {
 	case <-ctx.Done():
 		return ctx.Err()
+	case <-c.done:
+		// Close does not wait for calls in flight to time out.
+		return ErrClosed
 	case resp := <-respCh:
 		if resp.Error != nil {
 			return resp.Error
