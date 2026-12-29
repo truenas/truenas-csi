@@ -624,12 +624,17 @@ func (s *ControllerServer) createNFSVolume(ctx context.Context, volumeID, datase
 	return volInfo, nil
 }
 
+// volumeTargetNamePrefix starts the name of every volume's iSCSI target and NVMe-oF
+// subsystem. Nodes find a volume's session by that name when no connector file
+// records it, so the names must not change for existing volumes.
+const volumeTargetNamePrefix = "csi-"
+
 // makeISCSITargetSuffix creates a valid iSCSI target name suffix from a volume ID.
 // The name is converted to lowercase and non-allowed characters are replaced with
 // dashes to comply with TrueNAS's requirement: lowercase alphanumeric, dot, dash,
 // and colon only. Truncated to fit within TrueNAS's 120 character limit.
 func makeISCSITargetSuffix(volumeID string) string {
-	suffix := strings.ToLower(fmt.Sprintf("csi-%s", volumeID))
+	suffix := strings.ToLower(volumeTargetNamePrefix + volumeID)
 	result := make([]byte, 0, len(suffix))
 	for i := 0; i < len(suffix); i++ {
 		c := suffix[i]
@@ -691,7 +696,7 @@ func validateNVMeOFParameters(parameters map[string]string) error {
 // generates the subnqn from the global basenqn plus this name, so it is sanitized
 // to NQN-safe characters.
 func makeNVMeSubsysName(volumeID string) string {
-	name := strings.ToLower("csi-" + volumeID)
+	name := strings.ToLower(volumeTargetNamePrefix + volumeID)
 	result := make([]byte, 0, len(name))
 	for i := 0; i < len(name); i++ {
 		c := name[i]

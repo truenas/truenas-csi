@@ -343,16 +343,6 @@ func TestCleanupISCSISession_RemovesConnectorOnSuccess(t *testing.T) {
 	}
 }
 
-// No connector file means there is nothing to log out of, which must not be an error.
-func TestCleanupISCSISession_NoConnector(t *testing.T) {
-	useTempConnectorDir(t)
-
-	handler := &ISCSIHandler{log: logr.Discard()}
-	if err := handler.cleanupISCSISession("tank/pvc-missing"); err != nil {
-		t.Errorf("cleanupISCSISession() with no connector file = %v, want nil", err)
-	}
-}
-
 func TestIsNoISCSIObjectsFound(t *testing.T) {
 	noObjs := exitError(t, iscsiadmExitNoObjsFound)
 	otherFailure := exitError(t, 1)

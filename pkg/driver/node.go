@@ -112,32 +112,79 @@ func (s *NodeServer) getHandler(publishContext map[string]string) (ProtocolHandl
 	}
 }
 
-// handlerForVolume picks the protocol handler for Unstage/Expand, where no publish
-// context is available. The connector file written at stage time is the primary
-// signal (NVMe first, then iSCSI).
-//
-// When no connector file exists the protocol is recovered from the mount at path.
-// Falling straight through to NFS is not safe: NFS Unstage is a no-op, so a block
-// volume whose connector file was lost would be reported as unstaged while its
-// staging mount and its session stayed in place, and the next stage would hand that
-// stale mount to workloads.
+// handlerForVolume picks the protocol handler for NodeExpandVolume, which gets no
+// publish context: the one named by the volume's connector file or its mount, else
+// NFS, whose Expand does nothing. Unlike handlerForUnstage it does not look for a
+// session: NVMe-oF's Expand cannot work without a connector file, so a raw block
+// volume without one keeps the NFS fallback here.
 func (s *NodeServer) handlerForVolume(volumeID, path string) ProtocolHandler {
+	if handler := s.handlerFromConnectorOrMount(volumeID, path); handler != nil {
+		return handler
+	}
+	s.driver.Log().V(LogLevelDebug).Info("No connector file and nothing mounted for volume, treating it as NFS",
+		"volumeId", volumeID, "path", path)
+	return s.nfsHandler
+}
+
+// handlerForUnstage picks the protocol handler for NodeUnstageVolume, which gets no
+// publish context. It falls back to NFS, whose Unstage does nothing, only when
+// nothing shows the volume is a block volume: no connector file, no block device
+// mounted at path, and no session to a target or subsystem named for the volume. A
+// raw block volume has nothing mounted at its staging path, so without a connector
+// file its session is the only sign it was staged.
+func (s *NodeServer) handlerForUnstage(volumeID, path string) ProtocolHandler {
+	if handler := s.handlerFromConnectorOrMount(volumeID, path); handler != nil {
+		return handler
+	}
+	if handler := s.handlerForSession(volumeID); handler != nil {
+		s.driver.Log().Info("No connector file and nothing mounted for volume, recovered the protocol from its session",
+			"volumeId", volumeID, "path", path, "protocol", handler.Protocol())
+		return handler
+	}
+	s.driver.Log().V(LogLevelDebug).Info("No connector file, nothing mounted and no session for volume, treating it as NFS",
+		"volumeId", volumeID, "path", path)
+	return s.nfsHandler
+}
+
+// handlerFromConnectorOrMount returns the handler named by the volume's connector
+// file (NVMe first, then iSCSI), else the one for what is mounted at path, else nil.
+//
+// Without a connector file the protocol comes from the mount. Falling straight
+// through to NFS is not safe: NFS Unstage is a no-op, so a block volume whose
+// connector file was lost would be reported as unstaged while its staging mount and
+// its session stayed in place, and the next stage would hand that stale mount to
+// workloads.
+func (s *NodeServer) handlerFromConnectorOrMount(volumeID, path string) ProtocolHandler {
 	if _, err := os.Stat(nvmeConnectorPath(volumeID)); err == nil {
 		return s.nvmeofHandler
 	}
 	if _, err := os.Stat(connectorPath(volumeID)); err == nil {
 		return s.iscsiHandler
 	}
-
 	if handler := s.handlerForMount(path); handler != nil {
 		s.driver.Log().Info("No connector file for volume, recovered the protocol from the mount",
 			"volumeId", volumeID, "path", path, "protocol", handler.Protocol())
 		return handler
 	}
+	return nil
+}
 
-	s.driver.Log().V(LogLevelDebug).Info("No connector file and nothing mounted for volume, treating it as NFS",
-		"volumeId", volumeID, "path", path)
-	return s.nfsHandler
+// handlerForSession returns the handler for a session the node holds to the target
+// or subsystem named for volumeID, or nil when there is none. A failed lookup is
+// logged and treated as none: NFS volumes that are already unmounted get here too,
+// and their unstage must not fail on it.
+func (s *NodeServer) handlerForSession(volumeID string) ProtocolHandler {
+	if found, err := nvmeVolumeSubsystems(volumeID); err != nil {
+		s.driver.Log().Info("Failed to look for an NVMe-oF subsystem named for the volume", "volumeId", volumeID, "error", err)
+	} else if len(found) > 0 {
+		return s.nvmeofHandler
+	}
+	if sessions, err := iscsiVolumeSessions(volumeID); err != nil {
+		s.driver.Log().Info("Failed to look for an iSCSI session named for the volume", "volumeId", volumeID, "error", err)
+	} else if len(sessions) > 0 {
+		return s.iscsiHandler
+	}
+	return nil
 }
 
 // handlerForMount identifies the protocol of whatever is mounted at path, or returns
@@ -337,9 +384,9 @@ func (s *NodeServer) NodeUnstageVolume(ctx context.Context, req *csi.NodeUnstage
 	}
 	defer s.ReleaseLock(lockKey)
 
-	// No publish context here — pick the handler from the connector file, or from
-	// the staging mount itself when the connector file is gone.
-	handler := s.handlerForVolume(req.VolumeId, req.StagingTargetPath)
+	// No publish context here: pick the handler from the connector file, or from the
+	// staging mount or the volume's session when the connector file is gone.
+	handler := s.handlerForUnstage(req.VolumeId, req.StagingTargetPath)
 
 	// Build unstage request
 	unstageReq := &UnstageRequest{
