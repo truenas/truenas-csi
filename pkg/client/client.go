@@ -53,8 +53,7 @@ const (
 	errnameNotAuthenticated      = "ENOTAUTHENTICATED"
 
 	// API methods called directly by the client
-	methodCorePing            = "core.ping"
-	methodAuthLoginWithAPIKey = "auth.login_with_api_key"
+	methodCorePing = "core.ping"
 
 	// Logging verbosity levels (for logr.Logger.V())
 	// V(0) - Always logged (critical errors, startup/shutdown)
@@ -79,8 +78,13 @@ var (
 
 // Config holds configuration for the TrueNAS client.
 type Config struct {
-	URL                string
-	APIKey             string
+	URL    string
+	APIKey string
+	// Username is the TrueNAS user the API key belongs to. With it the client logs
+	// in through auth.login_ex: with SCRAM where TrueNAS supports it, from API v27,
+	// else with the plain key. Without it the client falls back to
+	// auth.login_with_api_key, which API v28 removed.
+	Username           string
 	TLSConfig          *tls.Config
 	InsecureSkipVerify bool
 	CallTimeout        time.Duration
@@ -248,12 +252,19 @@ type Client struct {
 	// reconnects counts successful reconnections, for the driver's metrics.
 	reconnects atomic.Uint64
 
-	// apiVersionPinned ensures the API version is resolved/verified only once.
-	apiVersionPinned atomic.Bool
+	// apiVersion is the API version of the current or last connection, chosen
+	// anew each time the client connects.
+	apiVersion atomic.Pointer[apiVersion]
 
-	// supportedVersions is the list /api/versions advertised at preflight, e.g.
-	// ["v25.10.0","v27.0.0"]. Nil when the preflight fetch failed.
-	supportedVersions []string
+	// usernameWarning warns once that the client logs in without a username.
+	usernameWarning sync.Once
+
+	// The salted password of the last SCRAM login, for the salt and iteration
+	// count it was derived with (protected by scramMu).
+	scramMu         sync.Mutex
+	scramSalt       []byte
+	scramIterations int
+	scramSalted     []byte
 
 	// Concurrency limiter for WebSocket calls
 	callSem *semaphore.Weighted
@@ -313,16 +324,6 @@ func (c *Client) Connect(ctx context.Context) error {
 		return nil
 	}
 
-	// Resolve and verify the pinned API version once, before the initial dial.
-	// A genuinely unsupported version fails fast (not a transient error); a failed
-	// preflight falls through to the pinned version so reconnect logic can retry.
-	if c.apiVersionPinned.CompareAndSwap(false, true) {
-		if err := c.verifyAndPinAPIVersion(ctx); err != nil {
-			c.apiVersionPinned.Store(false)
-			return err
-		}
-	}
-
 	err := c.dial(ctx)
 	if err == nil {
 		return nil
@@ -349,7 +350,8 @@ func (c *Client) Connect(ctx context.Context) error {
 	return c.waitForConnection(ctx)
 }
 
-// dial establishes a WebSocket connection to TrueNAS and authenticates.
+// dial picks the API version, establishes a WebSocket connection to TrueNAS, and
+// logs in.
 func (c *Client) dial(ctx context.Context) error {
 	if c.closed.Load() {
 		return ErrClosed
@@ -362,9 +364,15 @@ func (c *Client) dial(ctx context.Context) error {
 		defer cancel()
 	}
 
-	c.log.Info("Connecting to TrueNAS", "url", c.config.URL, "proxy", c.proxyFor(c.config.URL), "timeout", defaultDialTimeout)
+	version, endpoint, err := c.resolveAPIVersion(ctx)
+	if err != nil {
+		c.log.Error(err, "Failed to pick the TrueNAS API version")
+		return err
+	}
 
-	conn, _, err := websocket.Dial(ctx, c.config.URL, &websocket.DialOptions{
+	c.log.Info("Connecting to TrueNAS", "url", endpoint, "proxy", c.proxyFor(endpoint), "timeout", defaultDialTimeout)
+
+	conn, _, err := websocket.Dial(ctx, endpoint, &websocket.DialOptions{
 		HTTPClient: &http.Client{
 			Transport: &http.Transport{
 				Proxy:               c.config.Proxy,
@@ -381,44 +389,19 @@ func (c *Client) dial(ctx context.Context) error {
 	// Set read limit for large JSON responses (dataset/snapshot lists can be large)
 	conn.SetReadLimit(defaultReadLimit)
 
-	c.log.V(logLevelInfo).Info("WebSocket connected, authenticating")
+	c.log.V(logLevelInfo).Info("WebSocket connected, logging in")
 
-	// Authenticate before storing connection (direct read/write, no readLoop yet)
+	// Log in before storing the connection (direct read/write, no readLoop yet).
 	authCtx, authCancel := context.WithTimeout(ctx, c.config.CallTimeout)
 	defer authCancel()
 
-	authReq := request{
-		ID:      c.nextID.Add(1),
-		Method:  methodAuthLoginWithAPIKey,
-		Params:  []string{c.config.APIKey},
-		JSONRPC: jsonRPCVersion,
-	}
-
-	if err = wsjson.Write(authCtx, conn, authReq); err != nil {
+	mechanism, err := c.login(authCtx, conn, version)
+	if err != nil {
 		conn.Close(websocket.StatusNormalClosure, "")
-		c.log.Error(err, "TrueNAS auth write error")
-		return &ConnectionError{Op: "write", Err: err}
+		c.log.Error(err, "TrueNAS login failed", "apiVersion", version)
+		return err
 	}
-
-	var authResp response
-	if err = wsjson.Read(authCtx, conn, &authResp); err != nil {
-		conn.Close(websocket.StatusNormalClosure, "")
-		c.log.Error(err, "TrueNAS auth read error")
-		return &ConnectionError{Op: "read", Err: err}
-	}
-
-	if authResp.Error != nil {
-		conn.Close(websocket.StatusNormalClosure, "")
-		c.log.Error(nil, "TrueNAS authentication error", "error", authResp.Error)
-		return authResp.Error
-	}
-
-	var ok bool
-	if err = json.Unmarshal(authResp.Result, &ok); err != nil || !ok {
-		conn.Close(websocket.StatusNormalClosure, "")
-		c.log.Error(nil, "TrueNAS authentication rejected")
-		return ErrAuthFailed
-	}
+	c.apiVersion.Store(&version)
 
 	connDone := make(chan struct{})
 
@@ -430,7 +413,7 @@ func (c *Client) dial(ctx context.Context) error {
 	go c.readLoop(conn, connDone)
 	go c.pingLoop(conn, connDone)
 
-	c.log.Info("Connected to TrueNAS")
+	c.log.Info("Connected to TrueNAS", "apiVersion", version, "login", mechanism)
 	return nil
 }
 

@@ -84,9 +84,16 @@ helm install truenas-csi truenas-csi/truenas-csi \
   --namespace truenas-csi --create-namespace \
   --set truenas.url=wss://YOUR-TRUENAS-IP \
   --set truenas.apiKey=YOUR-API-KEY \
+  --set truenas.apiUser=YOUR-TRUENAS-USER \
   --set truenas.defaultPool=tank \
   --set truenas.insecureSkipTLS=true
 ```
+
+Set the TrueNAS user the API key belongs to as well (`truenas.apiUser`, or the
+`username` key of the credentials Secret in the manifest and on OpenShift). The
+driver needs it on TrueNAS 28, and with it the driver logs in with SCRAM from
+TrueNAS 27 on, which never sends the key itself. Without it the driver logs in with
+the API key alone, which TrueNAS 25.10 and 27 still accept.
 
 **Manifest:**
 
@@ -366,6 +373,7 @@ The TrueNAS CSI Driver supports Red Hat OpenShift 4.20+ and is designed for Oper
      namespace: truenas-csi
    stringData:
      api-key: "YOUR-API-KEY"
+     username: "YOUR-TRUENAS-USER"
    ```
 
 3. **Create TrueNASCSI resource**

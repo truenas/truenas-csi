@@ -66,8 +66,10 @@ spec:
                 type: integer
               credentialsSecret:
                 description: |-
-                  CredentialsSecret is the name of the Secret containing the TrueNAS API key
-                  The secret must have a key named "api-key"
+                  CredentialsSecret is the name of the Secret containing the TrueNAS API key,
+                  under the key "api-key". An optional "username" key names the TrueNAS user the
+                  API key belongs to, which TrueNAS 28 requires; with it the driver logs in with
+                  SCRAM from TrueNAS 27 on.
                 type: string
               defaultPool:
                 description: DefaultPool is the default ZFS pool to use for volume

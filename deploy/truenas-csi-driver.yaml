@@ -148,6 +148,9 @@ metadata:
 type: Opaque
 stringData:
   api-key: "your-api-key"
+  # TrueNAS user the API key belongs to. TrueNAS 28 requires it, and with it the
+  # driver logs in with SCRAM from TrueNAS 27 on.
+  # username: "your-truenas-user"
 
 ---
 # ConfigMap for driver configuration
@@ -219,6 +222,12 @@ spec:
                 secretKeyRef:
                   name: truenas-api-credentials
                   key: api-key
+            - name: TRUENAS_API_USER
+              valueFrom:
+                secretKeyRef:
+                  name: truenas-api-credentials
+                  key: username
+                  optional: true
             - name: TRUENAS_DEFAULT_POOL
               valueFrom:
                 configMapKeyRef:
@@ -445,6 +454,12 @@ spec:
                 secretKeyRef:
                   name: truenas-api-credentials
                   key: api-key
+            - name: TRUENAS_API_USER
+              valueFrom:
+                secretKeyRef:
+                  name: truenas-api-credentials
+                  key: username
+                  optional: true
             - name: TRUENAS_DEFAULT_POOL
               valueFrom:
                 configMapKeyRef:

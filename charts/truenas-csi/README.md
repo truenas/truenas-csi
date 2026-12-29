@@ -31,8 +31,10 @@ helm install truenas-csi truenas-csi/truenas-csi \
 | `truenas.url` | `""` | **Required.** WebSocket URL of the TrueNAS API, for example `wss://10.0.0.100` |
 | `truenas.defaultPool` | `""` | **Required.** Default ZFS pool for volumes |
 | `truenas.apiKey` | `""` | API key. Required unless `truenas.existingSecret` is set |
+| `truenas.apiUser` | `""` | TrueNAS user the API key belongs to. The driver needs it on TrueNAS 28, and with it logs in with SCRAM from TrueNAS 27 on |
 | `truenas.existingSecret` | `""` | Name of a Secret you manage instead, for example one produced by ExternalSecrets or Sealed Secrets |
 | `truenas.existingSecretKey` | `api-key` | Key inside that Secret holding the API key |
+| `truenas.existingSecretUserKey` | `username` | Key inside that Secret holding the user the API key belongs to, if any |
 | `truenas.nfsServer` | `""` | NFS server address. Derived from `truenas.url` when empty |
 | `truenas.iscsiPortal` | `""` | iSCSI portal `host:port`. Derived from `truenas.url` when empty |
 | `truenas.nvmeofPortal` | `""` | NVMe-oF portal `host:port`. Derived from `truenas.url` when empty |
@@ -47,7 +49,7 @@ A CA bundle only helps if the TrueNAS certificate is also issued for the host in
 `localhost`, so either replace it with one from your CA or use
 `truenas.insecureSkipTLS`.
 
-An upgrade that changes any of these, or `truenas.apiKey`, rolls the controller
+An upgrade that changes any of these, or `truenas.apiKey` or `truenas.apiUser`, rolls the controller
 and node pods, since they read the settings only at startup. The chart cannot see
 inside `truenas.existingSecret` or `truenas.existingCABundleConfigMap`, so after
 changing either of those, restart the pods yourself:

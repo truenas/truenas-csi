@@ -1400,7 +1400,7 @@ func (c *Client) GetAvailableSpace(ctx context.Context, poolName string) (int64,
 	}
 
 	method := methodZFSResourceQuery
-	if c.HasAPIVersion("v28.0.0") {
+	if c.connectedAPIVersion().atLeast(apiV28) {
 		method = methodZFSResourceList
 	}
 

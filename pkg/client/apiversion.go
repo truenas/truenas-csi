@@ -1,22 +1,30 @@
 package client
 
 import (
+	"cmp"
 	"context"
 	"crypto/tls"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"net/url"
+	"slices"
+	"strconv"
+	"strings"
 )
 
-// MinAPIVersion is the minimum TrueNAS versioned API the driver requires.
+// MinAPIVersion is the oldest TrueNAS API the driver supports.
 const MinAPIVersion = "v25.10.0"
 
 const (
-	apiPathPrefix     = "/api/"
-	apiVersionsPath   = "/api/versions"
-	apiVersionCurrent = "current"
+	apiPathPrefix   = "/api/"
+	apiVersionsPath = "/api/versions"
 )
+
+// errNoAPIVersions is a server that does not list its API versions, which TrueNAS
+// does from 25.04 on.
+var errNoAPIVersions = errors.New("TrueNAS does not list its API versions")
 
 // resolveAPIURL rewrites rawURL's path to /api/<version>, preserving scheme, host,
 // and port. Any existing path (e.g. /api/current) is replaced so operators only
@@ -75,6 +83,9 @@ func fetchSupportedAPIVersions(ctx context.Context, rawURL string, tlsConfig *tl
 	}
 	defer resp.Body.Close()
 
+	if resp.StatusCode == http.StatusNotFound {
+		return nil, fmt.Errorf("%w: GET %s returned HTTP %d", errNoAPIVersions, versionsURL, resp.StatusCode)
+	}
 	if resp.StatusCode != http.StatusOK {
 		return nil, fmt.Errorf("GET %s returned HTTP %d", versionsURL, resp.StatusCode)
 	}
@@ -86,54 +97,115 @@ func fetchSupportedAPIVersions(ctx context.Context, rawURL string, tlsConfig *tl
 	return versions, nil
 }
 
-// versionSupported reports whether target is present in supported.
-func versionSupported(supported []string, target string) bool {
-	for _, v := range supported {
-		if v == target {
-			return true
+// apiVersion is a TrueNAS API version, vMAJOR.MINOR.PATCH, as /api/versions lists
+// them.
+type apiVersion struct {
+	major, minor, patch int
+}
+
+// The API versions whose changes the client handles.
+var (
+	apiV25_10 = apiVersion{25, 10, 0}
+	apiV27    = apiVersion{27, 0, 0}
+	apiV28    = apiVersion{28, 0, 0}
+)
+
+// apiFamilies are the TrueNAS API versions the client is built for, oldest first,
+// by family: the major and minor version. The API changes from one family to the
+// next, so the client speaks the newest family here that a server serves, never a
+// newer one it does not know.
+var apiFamilies = []apiVersion{apiV25_10, apiV27, apiV28}
+
+func parseAPIVersion(s string) (apiVersion, bool) {
+	parts := strings.Split(strings.TrimPrefix(s, "v"), ".")
+	if len(parts) != 3 || !strings.HasPrefix(s, "v") {
+		return apiVersion{}, false
+	}
+	var n [3]int
+	for i, part := range parts {
+		v, err := strconv.Atoi(part)
+		if err != nil || v < 0 {
+			return apiVersion{}, false
+		}
+		n[i] = v
+	}
+	return apiVersion{n[0], n[1], n[2]}, true
+}
+
+func (v apiVersion) String() string {
+	return fmt.Sprintf("v%d.%d.%d", v.major, v.minor, v.patch)
+}
+
+func (v apiVersion) compare(o apiVersion) int {
+	return cmp.Or(cmp.Compare(v.major, o.major), cmp.Compare(v.minor, o.minor), cmp.Compare(v.patch, o.patch))
+}
+
+func (v apiVersion) atLeast(o apiVersion) bool {
+	return v.compare(o) >= 0
+}
+
+// selectAPIVersion picks the API version to connect with from those a server
+// advertises: the newest it serves in the newest family the client knows. For a
+// server the client knows, that is the server's own version, so no call goes
+// through TrueNAS's adapter for an older version, which has failed calls on some
+// 25.10 builds. For a newer server it is the newest API the client was built for.
+func selectAPIVersion(advertised []string) (apiVersion, error) {
+	var versions []apiVersion
+	for _, s := range advertised {
+		if v, ok := parseAPIVersion(s); ok {
+			versions = append(versions, v)
 		}
 	}
-	return false
+
+	for _, family := range slices.Backward(apiFamilies) {
+		var best apiVersion
+		found := false
+		for _, v := range versions {
+			if v.major == family.major && v.minor == family.minor && v.atLeast(family) && (!found || v.compare(best) > 0) {
+				best, found = v, true
+			}
+		}
+		if found {
+			return best, nil
+		}
+	}
+
+	if newest := slices.MaxFunc(append(versions, apiVersion{}), apiVersion.compare); newest.compare(apiFamilies[0]) < 0 {
+		return apiVersion{}, fmt.Errorf("%w: TrueNAS serves API %v and the driver needs %s or later; upgrade TrueNAS",
+			ErrUnsupportedAPIVersion, advertised, MinAPIVersion)
+	}
+	return apiVersion{}, fmt.Errorf("%w: TrueNAS serves API %v, none of which this driver knows; upgrade the CSI driver",
+		ErrUnsupportedAPIVersion, advertised)
 }
 
-// verifyAndPinAPIVersion rewrites the client's URL to the pinned API version and
-// verifies the server advertises it. If the supported-versions list cannot be
-// fetched (server temporarily unavailable), it proceeds with the pinned version
-// so the reconnect logic can take over instead of crash-looping.
-// verifyAndPinAPIVersion points the client at /api/current (the server's native
-// API, which avoids TrueNAS's unreliable older-version compat adapter) after
-// confirming the server advertises at least MinAPIVersion. A failed preflight is
-// non-fatal: it proceeds with /api/current so the reconnect logic can take over.
-func (c *Client) verifyAndPinAPIVersion(ctx context.Context) error {
-	resolved, err := resolveAPIURL(c.config.URL, apiVersionCurrent)
+// resolveAPIVersion asks the server which API versions it serves and returns the
+// one to connect with and its WebSocket URL. It asks on every connect, so the
+// client follows a TrueNAS upgrade. Not reaching the server is a connection error,
+// which the client retries; a server without a version the client supports is not.
+func (c *Client) resolveAPIVersion(ctx context.Context) (apiVersion, string, error) {
+	advertised, err := fetchSupportedAPIVersions(ctx, c.config.URL, c.config.TLSConfig, c.config.Proxy)
+	if errors.Is(err, errNoAPIVersions) {
+		return apiVersion{}, "", fmt.Errorf("%w: %w; upgrade TrueNAS to %s or later", ErrUnsupportedAPIVersion, err, MinAPIVersion)
+	}
 	if err != nil {
-		return err
+		return apiVersion{}, "", &ConnectionError{Op: "versions", Err: err}
 	}
-
-	supported, ferr := fetchSupportedAPIVersions(ctx, c.config.URL, c.config.TLSConfig, c.config.Proxy)
-	if ferr != nil {
-		c.log.V(logLevelInfo).Info("Could not fetch supported TrueNAS API versions; proceeding with /api/current (reconnect will retry if the server is unavailable)",
-			"error", ferr)
-		c.config.URL = resolved
-		return nil
+	version, err := selectAPIVersion(advertised)
+	if err != nil {
+		return apiVersion{}, "", err
 	}
-
-	if !versionSupported(supported, MinAPIVersion) {
-		return fmt.Errorf("%w: server does not advertise the minimum required version %s (supported: %v); upgrade TrueNAS",
-			ErrUnsupportedAPIVersion, MinAPIVersion, supported)
+	endpoint, err := resolveAPIURL(c.config.URL, version.String())
+	if err != nil {
+		return apiVersion{}, "", err
 	}
-
-	c.log.V(logLevelInfo).Info("Verified TrueNAS meets the minimum API version; connecting to /api/current",
-		"minVersion", MinAPIVersion, "supported", supported)
-	c.config.URL = resolved
-	c.supportedVersions = supported
-	return nil
+	return version, endpoint, nil
 }
 
-// HasAPIVersion reports whether the server advertised API version v (e.g. "v27.0.0")
-// at preflight. A server lists its own version and the older ones it still serves,
-// so this doubles as a "server is at least v" check. Returns false when the
-// preflight fetch failed.
-func (c *Client) HasAPIVersion(v string) bool {
-	return versionSupported(c.supportedVersions, v)
+// connectedAPIVersion returns the API version of the current or last connection,
+// or the zero version before the first.
+func (c *Client) connectedAPIVersion() apiVersion {
+	if v := c.apiVersion.Load(); v != nil {
+		return *v
+	}
+	return apiVersion{}
 }

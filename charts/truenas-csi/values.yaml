@@ -30,11 +30,17 @@ truenas:
   # API key. Used only when existingSecret is empty, in which case the chart
   # creates the Secret itself.
   apiKey: ""
+  # TrueNAS user the API key belongs to. TrueNAS 28 requires it, and with it the
+  # driver logs in with SCRAM from TrueNAS 27 on. Used only when existingSecret
+  # is empty.
+  apiUser: ""
   # Name of a Secret you manage instead, for example one produced by
   # ExternalSecrets or Sealed Secrets. Any Secret type works.
   existingSecret: ""
   # Key inside existingSecret that holds the API key.
   existingSecretKey: api-key
+  # Key inside existingSecret that holds the user the API key belongs to, if any.
+  existingSecretUserKey: username
 
 # Outbound HTTP proxy for the driver's connection to the TrueNAS API, for clusters
 # whose egress has to go through one. Empty connects directly. With a proxy set,

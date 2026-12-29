@@ -55,3 +55,19 @@ func TestLoadEnvConfig_CABundle(t *testing.T) {
 		t.Errorf("TrueNASCABundle = %q, want the path from %s", config.TrueNASCABundle, envCABundle)
 	}
 }
+
+func TestLoadEnvConfig_APIUser(t *testing.T) {
+	t.Setenv("TRUENAS_URL", "wss://truenas.example")
+	t.Setenv("TRUENAS_API_KEY", "key")
+	t.Setenv("TRUENAS_DEFAULT_POOL", "tank")
+
+	config := &driver.DriverConfig{}
+	if err := loadEnvConfig(config); err != nil || config.TrueNASUsername != "" {
+		t.Fatalf("loadEnvConfig() without %s = %v, username %q; want no error and no username", envAPIUser, err, config.TrueNASUsername)
+	}
+
+	t.Setenv(envAPIUser, "csi")
+	if err := loadEnvConfig(config); err != nil || config.TrueNASUsername != "csi" {
+		t.Errorf("loadEnvConfig() = %v, username %q; want csi from %s", err, config.TrueNASUsername, envAPIUser)
+	}
+}

@@ -27,6 +27,9 @@ var (
 // CA certificates to trust for the TrueNAS API.
 const envCABundle = "TRUENAS_CA_BUNDLE"
 
+// envAPIUser names the TrueNAS user the API key belongs to.
+const envAPIUser = "TRUENAS_API_USER"
+
 func main() {
 	logConfig := textlogger.NewConfig()
 	logConfig.AddFlags(flag.CommandLine)
@@ -126,6 +129,10 @@ func loadEnvConfig(config *driver.DriverConfig) error {
 	} else {
 		config.TrueNASAPIKey = val
 	}
+
+	// Optional: the TrueNAS user the API key belongs to. TrueNAS 28 requires it,
+	// and with it the driver logs in with SCRAM from TrueNAS 27 on.
+	config.TrueNASUsername = os.Getenv(envAPIUser)
 
 	if val := os.Getenv("TRUENAS_DEFAULT_POOL"); val == "" {
 		return fmt.Errorf("TRUENAS_DEFAULT_POOL is missing")

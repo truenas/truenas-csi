@@ -34,6 +34,12 @@ const certificateVerificationHint = "The driver does not trust the TrueNAS TLS c
 	"certificate TrueNAS ships with, turn verification off (TRUENAS_INSECURE_SKIP_VERIFY, insecureSkipTLS, or " +
 	"truenas.insecureSkipTLS)."
 
+// usernameRequiredHint follows a login refused for want of the API key's username,
+// naming the setting for each way the driver is deployed.
+const usernameRequiredHint = "This TrueNAS version logs in API keys only together with the username that owns " +
+	"the key. Set it as the username key of the credentials Secret (the Secret the TrueNASCSI resource names, or " +
+	"truenas.apiUser in the Helm chart), or as TRUENAS_API_USER."
+
 const (
 	DRIVER_NAME = "csi.truenas.io"
 
@@ -284,8 +290,12 @@ type DriverConfig struct {
 	// Mode determines which services to run: "controller", "node", or "all"
 	Mode DriverMode
 
-	TrueNASURL      string
-	TrueNASAPIKey   string
+	TrueNASURL    string
+	TrueNASAPIKey string
+	// TrueNASUsername is the TrueNAS user the API key belongs to. TrueNAS 28
+	// requires it, and with it the client logs in with SCRAM where TrueNAS
+	// supports it.
+	TrueNASUsername string
 	TrueNASInsecure bool
 	// TrueNASCABundle is a PEM file of CA certificates to trust for the TrueNAS
 	// API in addition to the system's, for a certificate from a private CA.
@@ -398,6 +408,7 @@ func NewDriver(config *DriverConfig) (*Driver, error) {
 	cfg := client.Config{
 		URL:          config.TrueNASURL,
 		APIKey:       config.TrueNASAPIKey,
+		Username:     config.TrueNASUsername,
 		TLSConfig:    tlsConfig,
 		Logger:       config.Logger,
 		CallObserver: metrics.RecordAPICall,
@@ -407,6 +418,9 @@ func NewDriver(config *DriverConfig) (*Driver, error) {
 	if err := truenasClient.Connect(ctx); err != nil {
 		if errors.Is(err, client.ErrCertificateVerification) {
 			return nil, fmt.Errorf("failed to connect to TrueNAS: %w\n\n%s", err, certificateVerificationHint)
+		}
+		if errors.Is(err, client.ErrUsernameRequired) {
+			return nil, fmt.Errorf("failed to connect to TrueNAS: %w\n\n%s", err, usernameRequiredHint)
 		}
 		return nil, fmt.Errorf("failed to connect to TrueNAS: %w", err)
 	}

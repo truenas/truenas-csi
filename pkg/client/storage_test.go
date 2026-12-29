@@ -1225,7 +1225,8 @@ func TestGetAvailableSpace_V28UsesList(t *testing.T) {
 	})
 
 	client := connectTestClient(t, mock)
-	client.supportedVersions = []string{MinAPIVersion, "v28.0.0"}
+	v28 := apiV28
+	client.apiVersion.Store(&v28)
 
 	space, err := client.GetAvailableSpace(testContext(t), "tank")
 

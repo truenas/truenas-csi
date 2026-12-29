@@ -34,9 +34,9 @@ func rolloutTestCR() *csiv1alpha1.TrueNASCSI {
 func TestHashWorkloadConfigFollowsEveryConfigMapKey(t *testing.T) {
 	apiKey := []byte("1-abcdef")
 	base := configMapData(rolloutTestCR())
-	baseHash := hashWorkloadConfig(base, apiKey, nil)
+	baseHash := hashWorkloadConfig(base, apiKey, nil, nil)
 
-	if again := hashWorkloadConfig(configMapData(rolloutTestCR()), apiKey, nil); again != baseHash {
+	if again := hashWorkloadConfig(configMapData(rolloutTestCR()), apiKey, nil, nil); again != baseHash {
 		t.Fatalf("hash of an unchanged configuration moved: %s then %s", baseHash, again)
 	}
 
@@ -44,7 +44,7 @@ func TestHashWorkloadConfigFollowsEveryConfigMapKey(t *testing.T) {
 		t.Run(key, func(t *testing.T) {
 			changed := maps.Clone(base)
 			changed[key] += "-changed"
-			if hashWorkloadConfig(changed, apiKey, nil) == baseHash {
+			if hashWorkloadConfig(changed, apiKey, nil, nil) == baseHash {
 				t.Errorf("changing %q did not change the hash", key)
 			}
 		})
@@ -53,7 +53,7 @@ func TestHashWorkloadConfigFollowsEveryConfigMapKey(t *testing.T) {
 
 func TestHashWorkloadConfigFollowsAPIKey(t *testing.T) {
 	config := configMapData(rolloutTestCR())
-	if hashWorkloadConfig(config, []byte("1-old"), nil) == hashWorkloadConfig(config, []byte("1-new"), nil) {
+	if hashWorkloadConfig(config, []byte("1-old"), nil, nil) == hashWorkloadConfig(config, []byte("1-new"), nil, nil) {
 		t.Error("rotating the API key did not change the hash")
 	}
 }
@@ -63,7 +63,7 @@ func TestHashWorkloadConfigFollowsAPIKey(t *testing.T) {
 func TestHashWorkloadConfigSeparatesValues(t *testing.T) {
 	a := map[string]string{"iscsiPortal": "x\nnfsServer=y", "nfsServer": "z"}
 	b := map[string]string{"iscsiPortal": "x", "nfsServer": "y\nnfsServer=z"}
-	if hashWorkloadConfig(a, nil, nil) == hashWorkloadConfig(b, nil, nil) {
+	if hashWorkloadConfig(a, nil, nil, nil) == hashWorkloadConfig(b, nil, nil, nil) {
 		t.Error("two different configurations hashed the same")
 	}
 }
@@ -156,9 +156,9 @@ func TestRequestsForCredentialsSecret(t *testing.T) {
 func TestHashWorkloadConfigFollowsCABundle(t *testing.T) {
 	config := configMapData(rolloutTestCR())
 	apiKey := []byte("1-abcdef")
-	without := hashWorkloadConfig(config, apiKey, nil)
-	first := hashWorkloadConfig(config, apiKey, []byte("-----BEGIN CERTIFICATE-----\nfirst"))
-	second := hashWorkloadConfig(config, apiKey, []byte("-----BEGIN CERTIFICATE-----\nsecond"))
+	without := hashWorkloadConfig(config, apiKey, nil, nil)
+	first := hashWorkloadConfig(config, apiKey, nil, []byte("-----BEGIN CERTIFICATE-----\nfirst"))
+	second := hashWorkloadConfig(config, apiKey, nil, []byte("-----BEGIN CERTIFICATE-----\nsecond"))
 
 	if first == without || second == without || first == second {
 		t.Errorf("hashes without a bundle, with one and with another: %s, %s, %s; want all different", without, first, second)
@@ -204,5 +204,40 @@ func TestRequestsForTrustedCA(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+// Setting or changing the user the API key belongs to restarts the CSI pods, like
+// rotating the key does. An install without one hashes as it did before.
+func TestHashWorkloadConfigFollowsAPIUser(t *testing.T) {
+	config := configMapData(rolloutTestCR())
+	key := []byte("1-key")
+	without := hashWorkloadConfig(config, key, nil, nil)
+	csi := hashWorkloadConfig(config, key, []byte("csi"), nil)
+	other := hashWorkloadConfig(config, key, []byte("other"), nil)
+	if without == csi || csi == other {
+		t.Error("setting or changing the API key's user did not change the hash")
+	}
+	if hashWorkloadConfig(config, key, []byte{}, nil) != without {
+		t.Error("an empty user changed the hash of an install that sets none")
+	}
+}
+
+// The user the API key belongs to is optional, so the Secret may lack it; the key
+// itself is not.
+func TestTrueNASEnvVarsReadTheAPIUserOptionally(t *testing.T) {
+	csi := rolloutTestCR()
+	found := map[string]*corev1.SecretKeySelector{}
+	for _, env := range buildTrueNASEnvVars(csi) {
+		if env.ValueFrom != nil && env.ValueFrom.SecretKeyRef != nil {
+			found[env.Name] = env.ValueFrom.SecretKeyRef
+		}
+	}
+	user, key := found["TRUENAS_API_USER"], found["TRUENAS_API_KEY"]
+	if user == nil || user.Name != csi.Spec.CredentialsSecret || user.Key != CredentialsSecretUserKey || user.Optional == nil || !*user.Optional {
+		t.Errorf("TRUENAS_API_USER = %+v, want the optional %q key of the credentials Secret", user, CredentialsSecretUserKey)
+	}
+	if key == nil || key.Optional != nil {
+		t.Errorf("TRUENAS_API_KEY = %+v, want the required %q key", key, CredentialsSecretKey)
 	}
 }

@@ -19,7 +19,7 @@ They are read when a pod starts. The driver logs the route it takes at startup,
 which shows whether `NO_PROXY` applied:
 
 ```
-"Connecting to TrueNAS" url="wss://10.0.0.100/api/current" proxy="http://proxy.example:3128"
+"Connecting to TrueNAS" url="wss://10.0.0.100/api/v27.0.0" proxy="http://proxy.example:3128"
 ```
 
 `proxy="direct"` means no proxy is used. A password in the proxy URL is masked in
