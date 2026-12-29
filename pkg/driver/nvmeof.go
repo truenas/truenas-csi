@@ -44,9 +44,14 @@ const (
 	// nvmeByIDPrefix is the udev by-id symlink prefix for a namespace UUID.
 	nvmeByIDPrefix = "/dev/disk/by-id/nvme-uuid."
 
-	// Attributes of a fabrics controller in nvmeSysClassDir.
-	nvmeSysHostNQN = "hostnqn"
-	nvmeSysHostID  = "hostid"
+	// Attributes of a controller in nvmeSysClassDir.
+	nvmeSysSubsysNQN = "subsysnqn"
+	nvmeSysHostNQN   = "hostnqn"
+	nvmeSysHostID    = "hostid"
+
+	// nvmeMaxNQNLength is the longest NQN. TrueNAS cuts a generated subsystem NQN
+	// to it.
+	nvmeMaxNQNLength = 223
 
 	// Attributes of a block device in nvmeSysBlockDir.
 	nvmeSysBlockSubsysNQN    = "device/subsysnqn"
@@ -459,7 +464,7 @@ func nvmeDeviceBySubsysNQN(subnqn string) string {
 	}
 	for _, e := range entries {
 		ctrl := e.Name() // e.g. nvme0
-		data, err := os.ReadFile(filepath.Join(nvmeSysClassDir, ctrl, "subsysnqn"))
+		data, err := os.ReadFile(filepath.Join(nvmeSysClassDir, ctrl, nvmeSysSubsysNQN))
 		if err != nil || strings.TrimSpace(string(data)) != subnqn {
 			continue
 		}
@@ -578,26 +583,96 @@ func (h *NVMeOFHandler) Unstage(ctx context.Context, req *UnstageRequest) error 
 	return nil
 }
 
-// cleanupNVMeSession disconnects the subsystem and removes the connector file.
+// cleanupNVMeSession disconnects the volume's subsystem and removes the connector
+// file.
 //
-// The connector file is the only record of the volume's protocol and subsystem, so
-// it is kept when the disconnect fails: removing it would leave later unstage
-// attempts unable to recognize the volume as NVMe-oF. The failure is returned rather
-// than swallowed so the CSI call is retried instead of reporting a teardown that did
-// not happen.
+// The connector file names the subsystem. A volume without one (staged by a driver
+// version that kept connector files inside the container, or whose file was lost)
+// is still connected, found by the name the controller gives every volume's
+// subsystem; ignoring it would report the volume unstaged while the node stays
+// connected to it.
+//
+// The connector file is kept when the disconnect fails: it is the only record of the
+// volume's protocol and subsystem. The failure is returned rather than swallowed so
+// the CSI call is retried instead of reporting a teardown that did not happen.
 func (h *NVMeOFHandler) cleanupNVMeSession(ctx context.Context, volumeID string) error {
-	info := h.loadConnector(volumeID)
+	var subnqn string
+	if info := h.loadConnector(volumeID); info != nil {
+		subnqn = info.SubNQN
+	}
+	if subnqn == "" {
+		found, err := nvmeVolumeSubsystems(volumeID)
+		if err != nil {
+			return fmt.Errorf("no connector file names the NVMe-oF subsystem of volume %s, and looking for it by name failed: %w", volumeID, err)
+		}
+		switch len(found) {
+		case 0:
+		case 1:
+			subnqn = found[0]
+			h.log.Info("No connector file for volume, disconnecting its NVMe-oF subsystem found by name",
+				"volumeId", volumeID, "subnqn", subnqn)
+		default:
+			return fmt.Errorf("no connector file names the NVMe-oF subsystem of volume %s, and the node is connected to several named for it: %s",
+				volumeID, strings.Join(found, ", "))
+		}
+	}
+
 	// Disconnecting a subsystem that is not connected is an error in nvme-cli, so
 	// the check keeps repeated unstage attempts idempotent.
-	if info != nil && info.SubNQN != "" && nvmeSubsystemConnected(info.SubNQN) {
-		if err := h.nvmeDisconnect(ctx, info.SubNQN); err != nil {
-			return fmt.Errorf("failed to disconnect NVMe-oF subsystem %s: %w", info.SubNQN, err)
+	if subnqn != "" && nvmeSubsystemConnected(subnqn) {
+		if err := h.nvmeDisconnect(ctx, subnqn); err != nil {
+			return fmt.Errorf("failed to disconnect NVMe-oF subsystem %s: %w", subnqn, err)
 		}
 	}
 	if err := os.Remove(nvmeConnectorPath(volumeID)); err != nil && !os.IsNotExist(err) {
 		return fmt.Errorf("failed to remove connector file: %w", err)
 	}
 	return nil
+}
+
+// nvmeVolumeSubsystems returns the NQNs of the subsystems named for volumeID that
+// the node has a controller for. The controller names every volume's subsystem
+// makeNVMeSubsysName(volumeID), and TrueNAS makes its NQN "<basenqn>:<name>", so the
+// subsystem is found without a connector file, the base NQN, the API or a mount.
+func nvmeVolumeSubsystems(volumeID string) ([]string, error) {
+	entries, err := os.ReadDir(nvmeSysClassDir)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return nil, nil // no NVMe controllers on this node
+		}
+		return nil, fmt.Errorf("listing NVMe controllers: %w", err)
+	}
+	name := makeNVMeSubsysName(volumeID)
+	var found []string
+	for _, e := range entries {
+		data, err := os.ReadFile(filepath.Join(nvmeSysClassDir, e.Name(), nvmeSysSubsysNQN))
+		if err != nil {
+			continue // a controller going away as we look
+		}
+		if nqn := strings.TrimSpace(string(data)); nvmeNQNNamedFor(nqn, name) && !slices.Contains(found, nqn) {
+			found = append(found, nqn)
+		}
+	}
+	return found, nil
+}
+
+// nvmeNQNNamedFor reports whether subnqn is the NQN TrueNAS generates for a subsystem
+// named name: "<basenqn>:<name>", cut to nvmeMaxNQNLength. The name holds no colon,
+// so a cut NQN ends in a colon and the start of the name.
+func nvmeNQNNamedFor(subnqn, name string) bool {
+	if strings.HasSuffix(subnqn, ":"+name) {
+		return true
+	}
+	if len(subnqn) != nvmeMaxNQNLength {
+		return false
+	}
+	i := strings.LastIndex(subnqn, ":")
+	if i < 0 {
+		return false
+	}
+	// A cut that leaves no more than "csi-" of the name identifies nothing.
+	rest := subnqn[i+1:]
+	return len(rest) > len(volumeTargetNamePrefix) && strings.HasPrefix(name, rest)
 }
 
 // nvmeSubsystemConnected reports whether any local controller is attached to subnqn.
@@ -610,7 +685,7 @@ func nvmeSubsystemConnected(subnqn string) bool {
 		return false
 	}
 	for _, e := range entries {
-		data, err := os.ReadFile(filepath.Join(nvmeSysClassDir, e.Name(), "subsysnqn"))
+		data, err := os.ReadFile(filepath.Join(nvmeSysClassDir, e.Name(), nvmeSysSubsysNQN))
 		if err == nil && strings.TrimSpace(string(data)) == subnqn {
 			return true
 		}

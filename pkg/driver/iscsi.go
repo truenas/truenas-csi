@@ -50,8 +50,27 @@ const (
 // be backed by a host path in the node plugin's pod spec: it records which protocol
 // and target each staged volume uses, and NodeUnstageVolume gets no publish context
 // to fall back on, so losing it on a container restart strands staged volumes (see
-// handlerForVolume for the recovery path). Overridable in tests.
+// handlerForUnstage for the recovery path). Overridable in tests.
 var connectorDir = "/var/lib/truenas-csi/connectors"
+
+var (
+	// iscsiSysSessionDir lists the node's iSCSI sessions, and iscsiSysConnectionDir
+	// their connections; overridable in tests.
+	iscsiSysSessionDir    = "/sys/class/iscsi_session"
+	iscsiSysConnectionDir = "/sys/class/iscsi_connection"
+)
+
+const (
+	// Entries in iscsiSysSessionDir are named session<N>, and the connections of
+	// session N in iscsiSysConnectionDir connection<N>:<M>.
+	iscsiSysSessionPrefix    = "session"
+	iscsiSysConnectionPrefix = "connection"
+
+	// Attributes of a session, and of a connection.
+	iscsiSysTargetName        = "targetname"
+	iscsiSysPersistentAddress = "persistent_address"
+	iscsiSysPersistentPort    = "persistent_port"
+)
 
 // ISCSIHandler implements the ProtocolHandler interface for iSCSI volumes
 type ISCSIHandler struct {
@@ -311,40 +330,152 @@ func (h *ISCSIHandler) Unstage(ctx context.Context, req *UnstageRequest) error {
 	return nil
 }
 
-// cleanupISCSISession logs out of the iSCSI session and removes the connector file.
+// cleanupISCSISession logs out of the volume's iSCSI target and removes the
+// connector file.
 //
-// The connector file is the only record of the volume's protocol and target, so it
-// is kept when logout fails: removing it would leave later unstage attempts unable
-// to recognize the volume as iSCSI. The failure is returned rather than swallowed so
-// the CSI call is retried instead of reporting a teardown that did not happen.
+// The connector file names the target. A volume without one (staged by a driver
+// version that kept connector files inside the container, or whose file was lost)
+// still has a session, found by the name the controller gives every volume's
+// target; ignoring it would report the volume unstaged while the node stays logged
+// in to it.
+//
+// The connector file is kept when logout fails: it is the only record of the
+// volume's protocol and target. The failure is returned rather than swallowed so the
+// CSI call is retried instead of reporting a teardown that did not happen.
 func (h *ISCSIHandler) cleanupISCSISession(volumeID string) error {
 	cpath := connectorPath(volumeID)
-	if _, err := os.Stat(cpath); err != nil {
-		return nil // No connector file, nothing to clean up
-	}
-
-	// Try to load connector - GetConnectorFromFile may fail validation if
-	// mountTargetDevice is nil, but we only need TargetIqn and TargetPortals
-	// for disconnect, so try to read the file directly as fallback
-	connector, err := iscsilib.GetConnectorFromFile(cpath)
-	if err != nil {
-		h.log.V(LogLevelDebug).Info("GetConnectorFromFile failed, trying direct read", "path", cpath, "error", err)
-		// Read file directly and unmarshal to get IQN and portals
-		connector = h.readConnectorDirect(cpath)
-	}
-
-	if connector != nil && connector.TargetIqn != "" {
-		if err := logoutISCSITarget(connector.TargetIqn, connector.TargetPortals); err != nil {
-			return fmt.Errorf("failed to log out of iSCSI target %s: %w", connector.TargetIqn, err)
+	var connector *iscsilib.Connector
+	if _, err := os.Stat(cpath); err == nil {
+		// GetConnectorFromFile may fail validation if mountTargetDevice is nil, but
+		// logout only needs TargetIqn and TargetPortals, so read the file directly
+		// as a fallback.
+		connector, err = iscsilib.GetConnectorFromFile(cpath)
+		if err != nil {
+			h.log.V(LogLevelDebug).Info("GetConnectorFromFile failed, trying direct read", "path", cpath, "error", err)
+			connector = h.readConnectorDirect(cpath)
 		}
-		h.log.V(LogLevelDebug).Info("Disconnected from iSCSI target", "targetIqn", connector.TargetIqn)
 	}
 
-	// Remove connector file
+	var targetIQN string
+	var portals []string
+	if connector != nil && connector.TargetIqn != "" {
+		targetIQN, portals = connector.TargetIqn, connector.TargetPortals
+	} else {
+		var err error
+		targetIQN, portals, err = iscsiVolumeTarget(volumeID)
+		if err != nil {
+			return fmt.Errorf("no connector file names the iSCSI target of volume %s, and looking for it by name failed: %w", volumeID, err)
+		}
+		if targetIQN != "" {
+			h.log.Info("No connector file for volume, logging out of its iSCSI target found by name",
+				"volumeId", volumeID, "targetIqn", targetIQN, "portals", portals)
+		}
+	}
+
+	if targetIQN != "" {
+		if err := logoutISCSITarget(targetIQN, portals); err != nil {
+			return fmt.Errorf("failed to log out of iSCSI target %s: %w", targetIQN, err)
+		}
+		h.log.V(LogLevelDebug).Info("Disconnected from iSCSI target", "targetIqn", targetIQN)
+	}
+
 	if err := os.Remove(cpath); err != nil && !os.IsNotExist(err) {
 		return fmt.Errorf("failed to remove connector file %s: %w", cpath, err)
 	}
 	return nil
+}
+
+// iscsiSession is one of the node's iSCSI sessions: its number in sysfs and the
+// target it is logged in to.
+type iscsiSession struct {
+	id        string
+	targetIQN string
+}
+
+// iscsiVolumeSessions returns the node's sessions to the target named for volumeID.
+// The controller names every volume's target "<IQN base>:" plus
+// makeISCSITargetSuffix(volumeID), so the sessions are found without a connector
+// file, the IQN base, the API or a mount.
+func iscsiVolumeSessions(volumeID string) ([]iscsiSession, error) {
+	entries, err := os.ReadDir(iscsiSysSessionDir)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return nil, nil // no iSCSI sessions on this node
+		}
+		return nil, fmt.Errorf("listing iSCSI sessions: %w", err)
+	}
+	suffix := ":" + makeISCSITargetSuffix(volumeID)
+	var sessions []iscsiSession
+	for _, e := range entries {
+		id, ok := strings.CutPrefix(e.Name(), iscsiSysSessionPrefix)
+		if !ok {
+			continue
+		}
+		data, err := os.ReadFile(filepath.Join(iscsiSysSessionDir, e.Name(), iscsiSysTargetName))
+		if err != nil {
+			continue // a session ending as we look
+		}
+		if iqn := strings.TrimSpace(string(data)); strings.HasSuffix(iqn, suffix) {
+			sessions = append(sessions, iscsiSession{id: id, targetIQN: iqn})
+		}
+	}
+	return sessions, nil
+}
+
+// iscsiVolumeTarget returns the target the node's sessions for volumeID are logged in
+// to and the portals they use, or an empty IQN when there is none.
+func iscsiVolumeTarget(volumeID string) (string, []string, error) {
+	sessions, err := iscsiVolumeSessions(volumeID)
+	if err != nil || len(sessions) == 0 {
+		return "", nil, err
+	}
+	iqn := sessions[0].targetIQN
+	var portals []string
+	for _, s := range sessions {
+		if s.targetIQN != iqn {
+			return "", nil, fmt.Errorf("the node is logged in to two targets named for the volume, %s and %s", iqn, s.targetIQN)
+		}
+		sessionPortals, err := iscsiSessionPortals(s.id)
+		if err != nil {
+			return "", nil, fmt.Errorf("session %s to %s: %w", s.id, iqn, err)
+		}
+		for _, p := range sessionPortals {
+			if !slices.Contains(portals, p) {
+				portals = append(portals, p)
+			}
+		}
+	}
+	return iqn, portals, nil
+}
+
+// iscsiSessionPortals returns the portal (address:port) of each connection of the
+// session numbered id.
+func iscsiSessionPortals(id string) ([]string, error) {
+	entries, err := os.ReadDir(iscsiSysConnectionDir)
+	if err != nil {
+		return nil, fmt.Errorf("listing iSCSI connections: %w", err)
+	}
+	prefix := iscsiSysConnectionPrefix + id + ":"
+	var portals []string
+	for _, e := range entries {
+		if !strings.HasPrefix(e.Name(), prefix) {
+			continue
+		}
+		dir := filepath.Join(iscsiSysConnectionDir, e.Name())
+		address, err := os.ReadFile(filepath.Join(dir, iscsiSysPersistentAddress))
+		if err != nil {
+			return nil, fmt.Errorf("reading the portal address: %w", err)
+		}
+		port, err := os.ReadFile(filepath.Join(dir, iscsiSysPersistentPort))
+		if err != nil {
+			return nil, fmt.Errorf("reading the portal port: %w", err)
+		}
+		portals = append(portals, net.JoinHostPort(strings.TrimSpace(string(address)), strings.TrimSpace(string(port))))
+	}
+	if len(portals) == 0 {
+		return nil, errors.New("no connection, so no portal to log out of")
+	}
+	return portals, nil
 }
 
 // logoutISCSITarget logs out of every portal of a target and drops its node
