@@ -211,8 +211,8 @@ the iSCSI extent along with its target.
 | `nfs.hosts` | Allowed hosts | `10.0.0.0/8,192.168.1.0/24` |
 | `nfs.networks` | Allowed networks | `10.0.0.0/8` |
 | `nfs.mountOptions` | Client mount options | `hard,nfsvers=4.1` |
-| `nfs.mapAllUser` | NFS user mapping (default: `root`) | `postgres` |
-| `nfs.mapAllGroup` | NFS group mapping (default: `wheel`) | `postgres` |
+| `nfs.mapAllUser` | User all access is squashed to (default: `root`). It owns the root directory of each new volume | `postgres` |
+| `nfs.mapAllGroup` | Group all access is squashed to (default: `wheel`). It owns the root directory of each new volume | `postgres` |
 | `nfs.rootSquash` | Squash all access to the mapped user (default: `true`). Set `false` for `no_root_squash` so a pod `fsGroup` can chown the volume root — required for ownership-sensitive non-root workloads (e.g. PostgreSQL/CNPG) | `false` |
 
 By default an NFS share squashes all client access to a single user (`mapall`,

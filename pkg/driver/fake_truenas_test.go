@@ -122,6 +122,9 @@ func (f *fakeTrueNAS) handle(method string, params []any) (any, *client.RPCError
 	if result, rpcErr, handled := f.handleSnapshot(method, params); handled {
 		return result, rpcErr
 	}
+	if result, handled := f.handleJob(method, params); handled {
+		return result, nil
+	}
 
 	dot := strings.LastIndex(method, ".")
 	collection, op := method[:dot], method[dot+1:]
@@ -183,6 +186,36 @@ func (f *fakeTrueNAS) handle(method string, params []any) (any, *client.RPCError
 		return true, nil
 	}
 	return nil, nil
+}
+
+// fakeUnknownUser is a user name the fake's filesystem.chown job fails on, as
+// TrueNAS does for a user that does not exist.
+const fakeUnknownUser = "no-such-user"
+
+// handleJob runs filesystem.chown as TrueNAS does, as a job that core.get_jobs
+// reports on. The job finishes at once.
+func (f *fakeTrueNAS) handleJob(method string, params []any) (any, bool) {
+	switch method {
+	case "filesystem.chown":
+		opts, _ := params[0].(map[string]any)
+		job := map[string]any{"id": f.nextID, "state": "SUCCESS"}
+		f.nextID++
+		if opts["user"] == fakeUnknownUser {
+			job["state"], job["error"] = "FAILED", "[EINVAL] filesystem.chown.user: "+fakeUnknownUser+": user does not exist"
+		}
+		f.records["core.job"] = append(f.records["core.job"], job)
+		return job["id"], true
+	case "core.get_jobs":
+		filters, _ := params[0].([]any)
+		matched := []map[string]any{}
+		for _, job := range f.records["core.job"] {
+			if f.matches(job, filters) {
+				matched = append(matched, job)
+			}
+		}
+		return matched, true
+	}
+	return nil, false
 }
 
 // handleSnapshot gives snapshots the ZFS rules TrueNAS enforces: an immediate
