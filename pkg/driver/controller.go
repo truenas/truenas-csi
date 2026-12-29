@@ -474,20 +474,12 @@ func (s *ControllerServer) CreateVolume(ctx context.Context, req *csi.CreateVolu
 func applyNFSShareParameters(opts *client.NFSShareCreateOptions, parameters map[string]string) {
 	stringPtr := func(s string) *string { return &s }
 
-	if val, ok := parameters[paramNFSRootSquash]; ok && strings.EqualFold(val, "false") {
-		opts.MapRootUser = stringPtr(defaultNFSMapRootUser)
-		opts.MapRootGroup = stringPtr(defaultNFSMapRootGroup)
-	} else {
-		mapAllUser := defaultNFSMapAllUser
-		if val, ok := parameters[paramNFSMapAllUser]; ok && val != "" {
-			mapAllUser = val
-		}
-		mapAllGroup := defaultNFSMapAllGroup
-		if val, ok := parameters[paramNFSMapAllGroup]; ok && val != "" {
-			mapAllGroup = val
-		}
+	if mapAllUser, mapAllGroup, squashed := nfsMapAll(parameters); squashed {
 		opts.MapAllUser = stringPtr(mapAllUser)
 		opts.MapAllGroup = stringPtr(mapAllGroup)
+	} else {
+		opts.MapRootUser = stringPtr(defaultNFSMapRootUser)
+		opts.MapRootGroup = stringPtr(defaultNFSMapRootGroup)
 	}
 
 	if hosts, ok := parameters[paramNFSHosts]; ok {
@@ -496,6 +488,39 @@ func applyNFSShareParameters(opts *client.NFSShareCreateOptions, parameters map[
 	if networks, ok := parameters[paramNFSNetworks]; ok {
 		opts.Networks = strings.Split(networks, ",")
 	}
+}
+
+// nfsMapAll returns the user and group an NFS share squashes all access to, or
+// squashed false when the StorageClass turns root squashing off and clients keep
+// their own IDs.
+func nfsMapAll(parameters map[string]string) (user, group string, squashed bool) {
+	if val, ok := parameters[paramNFSRootSquash]; ok && strings.EqualFold(val, "false") {
+		return "", "", false
+	}
+	user, group = defaultNFSMapAllUser, defaultNFSMapAllGroup
+	if val := parameters[paramNFSMapAllUser]; val != "" {
+		user = val
+	}
+	if val := parameters[paramNFSMapAllGroup]; val != "" {
+		group = val
+	}
+	return user, group, true
+}
+
+// ownNFSVolumeRoot gives the root of a new NFS volume to the account its share
+// squashes all access to. ZFS creates it root:wheel 0755, which that account
+// cannot write, and the kubelet cannot hand it to a pod's fsGroup either, since
+// its chown is squashed too. Nothing changes when access is squashed to
+// root:wheel, or not squashed at all.
+func (s *ControllerServer) ownNFSVolumeRoot(ctx context.Context, mountpoint string, parameters map[string]string) error {
+	user, group, squashed := nfsMapAll(parameters)
+	if !squashed || (user == defaultNFSMapAllUser && group == defaultNFSMapAllGroup) {
+		return nil
+	}
+	if err := s.driver.Client().Chown(ctx, mountpoint, user, group); err != nil {
+		return fmt.Errorf("failed to give the volume root to %s:%s, which its NFS share maps all access to: %w", user, group, err)
+	}
+	return nil
 }
 
 // createNFSVolume creates a ZFS filesystem dataset and NFS share for the volume.
@@ -547,6 +572,12 @@ func (s *ControllerServer) createNFSVolume(ctx context.Context, volumeID, datase
 	mountpoint := dataset.Mountpoint
 	if mountpoint == "" {
 		mountpoint = filepath.Join(DefaultMountpoint, datasetPath)
+	}
+
+	// Before the share exists, so the first client to mount sees the owner.
+	if err := s.ownNFSVolumeRoot(ctx, mountpoint, parameters); err != nil {
+		s.driver.Client().DeleteDataset(ctx, datasetPath, &client.DatasetDeleteOptions{Recursive: true, Force: true})
+		return nil, err
 	}
 
 	shareOpts := &client.NFSShareCreateOptions{
@@ -1347,6 +1378,11 @@ func (s *ControllerServer) createNFSShareForClone(ctx context.Context, volumeID,
 	mountpoint := dataset.Mountpoint
 	if mountpoint == "" {
 		mountpoint = fmt.Sprintf("/mnt/%s", datasetPath)
+	}
+
+	// A clone of a volume an earlier version created has a root:wheel root too.
+	if err := s.ownNFSVolumeRoot(ctx, mountpoint, parameters); err != nil {
+		return nil, err
 	}
 
 	shareOpts := &client.NFSShareCreateOptions{

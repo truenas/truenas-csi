@@ -31,7 +31,8 @@ parameters:
   # Restrict the export to specific hosts / networks (comma-separated).
   # nfs.hosts: "10.0.0.10,10.0.0.11"
   # nfs.networks: "10.0.0.0/8,192.168.1.0/24"
-  # User/group all access is squashed to (mapall). Defaults root / wheel.
+  # User/group all access is squashed to (mapall), which own the root directory
+  # of each new volume. Defaults root / wheel.
   # nfs.mapAllUser: "root"
   # nfs.mapAllGroup: "wheel"
   # Set false for no_root_squash so a pod fsGroup can own the volume root —
