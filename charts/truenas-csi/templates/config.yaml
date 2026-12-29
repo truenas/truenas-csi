@@ -23,6 +23,9 @@ metadata:
 type: Opaque
 stringData:
   {{ include "truenas-csi.secretKey" . }}: {{ required "Set truenas.apiKey, or truenas.existingSecret to use a Secret you manage" .Values.truenas.apiKey | quote }}
+  {{- with .Values.truenas.apiUser }}
+  {{ include "truenas-csi.secretUserKey" $ }}: {{ . | quote }}
+  {{- end }}
 {{- end }}
 {{- if .Values.truenas.caBundle }}
 ---

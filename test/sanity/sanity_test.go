@@ -36,6 +36,7 @@ const (
 //   - TRUENAS_ISCSI_PORTAL: iSCSI portal (e.g., 10.0.0.1:3260)
 //
 // Optional environment variables:
+//   - TRUENAS_API_USER: TrueNAS user the API key belongs to; logs in with SCRAM on TrueNAS 27+
 //   - TRUENAS_INSECURE_SKIP_VERIFY: Set to "true" for self-signed certs
 //   - TRUENAS_ISCSI_IQN_BASE: Custom IQN prefix
 //   - TRUENAS_NVMEOF_PORTAL: NVMe-oF portal (e.g., 10.0.0.1:4420); auto-derived if unset
@@ -442,16 +443,17 @@ func buildTestConfig(endpoint string) *driver.DriverConfig {
 	}
 
 	config := &driver.DriverConfig{
-		NodeID:        "sanity-test-node",
-		Endpoint:      "unix://" + endpoint,
-		TrueNASURL:    os.Getenv("TRUENAS_URL"),
-		TrueNASAPIKey: os.Getenv("TRUENAS_API_KEY"),
-		DefaultPool:   pool,
-		NFSServer:     os.Getenv("TRUENAS_NFS_SERVER"),
-		ISCSIPortal:   os.Getenv("TRUENAS_ISCSI_PORTAL"),
-		ISCSIIQNBase:  os.Getenv("TRUENAS_ISCSI_IQN_BASE"),
-		NVMeOFPortal:  os.Getenv("TRUENAS_NVMEOF_PORTAL"),
-		Logger:        textlogger.NewLogger(textlogger.NewConfig()),
+		NodeID:          "sanity-test-node",
+		Endpoint:        "unix://" + endpoint,
+		TrueNASURL:      os.Getenv("TRUENAS_URL"),
+		TrueNASAPIKey:   os.Getenv("TRUENAS_API_KEY"),
+		TrueNASUsername: os.Getenv("TRUENAS_API_USER"),
+		DefaultPool:     pool,
+		NFSServer:       os.Getenv("TRUENAS_NFS_SERVER"),
+		ISCSIPortal:     os.Getenv("TRUENAS_ISCSI_PORTAL"),
+		ISCSIIQNBase:    os.Getenv("TRUENAS_ISCSI_IQN_BASE"),
+		NVMeOFPortal:    os.Getenv("TRUENAS_NVMEOF_PORTAL"),
+		Logger:          textlogger.NewLogger(textlogger.NewConfig()),
 	}
 
 	if os.Getenv("TRUENAS_INSECURE_SKIP_VERIFY") == "true" {

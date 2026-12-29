@@ -47,6 +47,9 @@ type MockTrueNASServer struct {
 
 	// connectionCount tracks number of connections
 	connectionCount int
+
+	// login holds what the mock's login methods do; see mock_login_test.go.
+	login mockLogin
 }
 
 // NewMockTrueNASServer creates a new mock TrueNAS WebSocket server.
@@ -148,13 +151,20 @@ func (m *MockTrueNASServer) handleWebSocket(w http.ResponseWriter, r *http.Reque
 	// Serve the supported-versions preflight like real TrueNAS does, without
 	// counting it as a WebSocket connection.
 	if r.URL.Path == apiVersionsPath {
+		m.mu.RLock()
+		versions := m.login.versions
+		m.mu.RUnlock()
+		if versions == nil {
+			versions = []string{MinAPIVersion}
+		}
 		w.Header().Set("Content-Type", "application/json")
-		_ = json.NewEncoder(w).Encode([]string{MinAPIVersion})
+		_ = json.NewEncoder(w).Encode(versions)
 		return
 	}
 
 	m.mu.Lock()
 	m.connectionCount++
+	m.login.paths = append(m.login.paths, r.URL.Path)
 	m.mu.Unlock()
 
 	conn, err := websocket.Accept(w, r, &websocket.AcceptOptions{
@@ -166,14 +176,22 @@ func (m *MockTrueNASServer) handleWebSocket(w http.ResponseWriter, r *http.Reque
 	defer conn.Close(websocket.StatusNormalClosure, "")
 
 	// Handle messages
+	var scram mockSCRAMExchange
 	for {
 		var req request
 		if err := wsjson.Read(r.Context(), conn, &req); err != nil {
 			return
 		}
 
+		if resp, handled := m.handleLogin(req, &scram); handled {
+			if err := wsjson.Write(r.Context(), conn, resp); err != nil {
+				return
+			}
+			continue
+		}
+
 		// Record the request (except auth)
-		if req.Method != "auth.login_with_api_key" {
+		if !strings.HasPrefix(req.Method, "auth.") {
 			m.mu.Lock()
 			paramsJSON, _ := json.Marshal(req.Params)
 			m.requests = append(m.requests, RecordedRequest{
@@ -199,27 +217,6 @@ func (m *MockTrueNASServer) generateResponse(req request) response {
 	resp := response{
 		ID:      req.ID,
 		JSONRPC: jsonRPCVersion,
-	}
-
-	// Handle authentication
-	if req.Method == "auth.login_with_api_key" {
-		if m.authFailure {
-			resp.Error = &RPCError{Code: -1, Message: "Authentication failed"}
-			return resp
-		}
-
-		// Check API key
-		var params []string
-		if paramsBytes, err := json.Marshal(req.Params); err == nil {
-			if err := json.Unmarshal(paramsBytes, &params); err == nil && len(params) > 0 {
-				if params[0] == m.apiKey {
-					resp.Result, _ = json.Marshal(true)
-					return resp
-				}
-			}
-		}
-		resp.Result, _ = json.Marshal(false)
-		return resp
 	}
 
 	// Handle ping

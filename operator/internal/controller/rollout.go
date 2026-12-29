@@ -34,14 +34,16 @@ func (r *TrueNASCSIReconciler) workloadConfigHash(ctx context.Context, csi *csiv
 	if err != nil {
 		return "", err
 	}
-	return hashWorkloadConfig(r.desiredConfigMapData(csi), secret.Data[CredentialsSecretKey], caBundle), nil
+	return hashWorkloadConfig(r.desiredConfigMapData(csi), secret.Data[CredentialsSecretKey],
+		secret.Data[CredentialsSecretUserKey], caBundle), nil
 }
 
-// hashWorkloadConfig fingerprints the ConfigMap data, API key and trusted CA
-// bundle the CSI containers read. It depends only on the values, so re-applying an
-// unchanged configuration hashes the same and rolls nothing. A SHA-256 of the API
-// key reveals nothing usable about the key, only whether it changed.
-func hashWorkloadConfig(config map[string]string, apiKey, caBundle []byte) string {
+// hashWorkloadConfig fingerprints the ConfigMap data, API key, its user and the
+// trusted CA bundle the CSI containers read. It depends only on the values, so
+// re-applying an unchanged configuration hashes the same and rolls nothing. A
+// SHA-256 of the API key reveals nothing usable about the key, only whether it
+// changed.
+func hashWorkloadConfig(config map[string]string, apiKey, apiUser, caBundle []byte) string {
 	h := sha256.New()
 	// Keys are written in sorted order so equal configuration always hashes the
 	// same, and values are quoted so none can pass for a separator.
@@ -49,6 +51,9 @@ func hashWorkloadConfig(config map[string]string, apiKey, caBundle []byte) strin
 		fmt.Fprintf(h, "%s=%q\n", key, config[key])
 	}
 	fmt.Fprintf(h, "%s=%q\n", CredentialsSecretKey, apiKey)
+	if len(apiUser) > 0 {
+		fmt.Fprintf(h, "%s=%q\n", CredentialsSecretUserKey, apiUser)
+	}
 	if len(caBundle) > 0 {
 		fmt.Fprintf(h, "%s=%q\n", EnvCABundle, caBundle)
 	}

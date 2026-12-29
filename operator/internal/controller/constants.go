@@ -31,6 +31,10 @@ const (
 	// TrueNAS API key.
 	CredentialsSecretKey = "api-key"
 
+	// CredentialsSecretUserKey is the optional key in the credentials Secret that
+	// holds the TrueNAS user the API key belongs to. TrueNAS 28 requires it.
+	CredentialsSecretUserKey = "username"
+
 	// ConfigHashAnnotation is set on the CSI pod templates to a hash of the
 	// configuration their containers read from the environment, so that changing
 	// that configuration rolls the pods.

@@ -127,6 +127,14 @@ ca-bundle.crt
 {{- default "api-key" .Values.truenas.existingSecretKey -}}
 {{- end -}}
 
+{{- define "truenas-csi.secretUserKey" -}}
+{{- if .Values.truenas.existingSecret -}}
+{{- default "username" .Values.truenas.existingSecretUserKey -}}
+{{- else -}}
+username
+{{- end -}}
+{{- end -}}
+
 {{/*
 Driver image. The published tags carry a leading v, so an unset tag becomes
 v<appVersion> rather than the bare appVersion.
@@ -154,6 +162,12 @@ use separate keys.
     secretKeyRef:
       name: {{ include "truenas-csi.secretName" $ctx }}
       key: {{ include "truenas-csi.secretKey" $ctx }}
+- name: TRUENAS_API_USER
+  valueFrom:
+    secretKeyRef:
+      name: {{ include "truenas-csi.secretName" $ctx }}
+      key: {{ include "truenas-csi.secretUserKey" $ctx }}
+      optional: true
 - name: TRUENAS_DEFAULT_POOL
   valueFrom:
     configMapKeyRef:

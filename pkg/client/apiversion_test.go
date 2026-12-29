@@ -45,19 +45,6 @@ func TestResolveAPIURL(t *testing.T) {
 	}
 }
 
-func TestVersionSupported(t *testing.T) {
-	supported := []string{"v25.04.0", "v25.04.1", "v25.10.0"}
-	if !versionSupported(supported, "v25.10.0") {
-		t.Error("expected v25.10.0 to be supported")
-	}
-	if versionSupported(supported, "v26.0.0") {
-		t.Error("did not expect v26.0.0 to be supported")
-	}
-	if versionSupported(nil, "v25.10.0") {
-		t.Error("empty list should support nothing")
-	}
-}
-
 // newVersionsServer returns an httptest server that serves the given versions
 // list at /api/versions, plus the ws:// URL pointing at it.
 func newVersionsServer(t *testing.T, versions []string, status int) (*httptest.Server, string) {
@@ -100,56 +87,100 @@ func TestFetchSupportedAPIVersions_HTTPError(t *testing.T) {
 	}
 }
 
-func TestVerifyAndPinAPIVersion(t *testing.T) {
-	wantSuffix := apiPathPrefix + apiVersionCurrent // always connect to /api/current
+func TestFetchSupportedAPIVersions_NotFound(t *testing.T) {
+	_, wsURL := newVersionsServer(t, nil, http.StatusNotFound)
+	if _, err := fetchSupportedAPIVersions(context.Background(), wsURL, nil, nil); !errors.Is(err, errNoAPIVersions) {
+		t.Fatalf("got %v, want errNoAPIVersions on HTTP 404", err)
+	}
+}
 
-	t.Run("min supported -> connects to current", func(t *testing.T) {
-		_, wsURL := newVersionsServer(t, []string{"v25.04.0", MinAPIVersion}, http.StatusOK)
-		c := New(Config{URL: wsURL})
-		if err := c.verifyAndPinAPIVersion(context.Background()); err != nil {
-			t.Fatalf("unexpected error: %v", err)
+func TestParseAPIVersion(t *testing.T) {
+	if v, ok := parseAPIVersion("v25.10.3"); !ok || v != (apiVersion{25, 10, 3}) || v.String() != "v25.10.3" {
+		t.Errorf("parseAPIVersion(v25.10.3) = %v, %v", v, ok)
+	}
+	for _, bad := range []string{"25.10.0", "v25.10", "v25.10.x", "current", "", "v1.2.3.4", "v-1.0.0"} {
+		if _, ok := parseAPIVersion(bad); ok {
+			t.Errorf("parseAPIVersion(%q) succeeded, want it refused", bad)
 		}
-		if !strings.HasSuffix(c.config.URL, wantSuffix) {
-			t.Errorf("URL = %q, want suffix %q", c.config.URL, wantSuffix)
+	}
+}
+
+func TestSelectAPIVersion(t *testing.T) {
+	truenas27 := []string{"v25.04.0", "v25.04.1", "v25.04.2", "v25.10.0", "v25.10.1", "v25.10.2", "v25.10.3", "v25.10.4", "v25.10.5", "v27.0.0"}
+	for name, tc := range map[string]struct {
+		advertised []string
+		want       string
+	}{
+		"25.10.0":                          {[]string{"v25.04.0", "v25.10.0"}, "v25.10.0"},
+		"a later 25.10 speaks its own API": {[]string{"v25.04.0", "v25.10.0", "v25.10.1", "v25.10.2"}, "v25.10.2"},
+		"27":                               {truenas27, "v27.0.0"},
+		"28":                               {append(truenas27, "v28.0.0", "v28.0.3"), "v28.0.3"},
+		"an unknown family between":        {[]string{"v25.10.0", "v25.10.5", "v26.0.0"}, "v25.10.5"},
+		"newer than the client":            {append(truenas27, "v28.0.0", "v29.0.0"), "v28.0.0"},
+		"newer patches of an older family": {[]string{"v27.0.0", "v27.1.0"}, "v27.0.0"},
+		"unparsable entries are ignored":   {[]string{"current", "v25.10.0", "vNext"}, "v25.10.0"},
+	} {
+		got, err := selectAPIVersion(tc.advertised)
+		if err != nil || got.String() != tc.want {
+			t.Errorf("%s: selectAPIVersion(%v) = %v, %v; want %s", name, tc.advertised, got, err, tc.want)
+		}
+	}
+
+	for name, tc := range map[string]struct {
+		advertised []string
+		hint       string
+	}{
+		"too old":   {[]string{"v25.04.0", "v25.04.2"}, "upgrade TrueNAS"},
+		"none":      {nil, "upgrade TrueNAS"},
+		"too new":   {[]string{"v29.0.0", "v30.0.0"}, "upgrade the CSI driver"},
+		"unknown 1": {[]string{"v26.0.0"}, "upgrade the CSI driver"},
+	} {
+		_, err := selectAPIVersion(tc.advertised)
+		if !errors.Is(err, ErrUnsupportedAPIVersion) || !strings.Contains(err.Error(), tc.hint) {
+			t.Errorf("%s: selectAPIVersion(%v) = %v, want ErrUnsupportedAPIVersion saying %q", name, tc.advertised, err, tc.hint)
+		}
+	}
+}
+
+func TestResolveAPIVersion(t *testing.T) {
+	t.Run("picks the endpoint", func(t *testing.T) {
+		_, wsURL := newVersionsServer(t, []string{"v25.10.0", "v27.0.0"}, http.StatusOK)
+		c := New(Config{URL: wsURL + "/api/current"})
+		version, endpoint, err := c.resolveAPIVersion(context.Background())
+		if err != nil || version != apiV27 || !strings.HasSuffix(endpoint, "/api/v27.0.0") {
+			t.Fatalf("resolveAPIVersion() = %v, %q, %v; want v27.0.0 at /api/v27.0.0", version, endpoint, err)
 		}
 	})
 
-	t.Run("below minimum fails fast", func(t *testing.T) {
-		_, wsURL := newVersionsServer(t, []string{"v25.04.0", "v25.04.1"}, http.StatusOK)
-		c := New(Config{URL: wsURL})
-		err := c.verifyAndPinAPIVersion(context.Background())
-		if err == nil {
-			t.Fatal("expected ErrUnsupportedAPIVersion")
-		}
-		if !errors.Is(err, ErrUnsupportedAPIVersion) {
-			t.Errorf("unexpected error: %v", err)
-		}
-	})
-
-	t.Run("fetch failure proceeds with current", func(t *testing.T) {
-		// Point at a closed port so the GET fails; verify it still pins to current.
+	t.Run("an unreachable server is retried", func(t *testing.T) {
 		srv, wsURL := newVersionsServer(t, nil, http.StatusOK)
-		srv.Close() // close immediately so the request fails
-		c := New(Config{URL: wsURL})
-		if err := c.verifyAndPinAPIVersion(context.Background()); err != nil {
-			t.Fatalf("expected nil (graceful fallback), got %v", err)
+		srv.Close()
+		_, _, err := New(Config{URL: wsURL}).resolveAPIVersion(context.Background())
+		if !IsConnectionError(err) {
+			t.Fatalf("resolveAPIVersion() = %v, want a connection error, which the client retries", err)
 		}
-		if !strings.HasSuffix(c.config.URL, wantSuffix) {
-			t.Errorf("URL not pinned on fallback: %q", c.config.URL)
+	})
+
+	t.Run("a server too old to list its versions fails at once", func(t *testing.T) {
+		_, wsURL := newVersionsServer(t, nil, http.StatusNotFound)
+		_, _, err := New(Config{URL: wsURL}).resolveAPIVersion(context.Background())
+		if !errors.Is(err, ErrUnsupportedAPIVersion) || IsConnectionError(err) {
+			t.Fatalf("resolveAPIVersion() = %v, want ErrUnsupportedAPIVersion, not retried", err)
 		}
 	})
 }
 
-func TestHasAPIVersion(t *testing.T) {
-	c := &Client{}
-	if c.HasAPIVersion("v25.10.0") {
-		t.Error("expected false before preflight")
+// The client connects to the versioned endpoint it picked, not /api/current.
+func TestConnect_UsesTheSelectedEndpoint(t *testing.T) {
+	mock := NewMockTrueNASServer()
+	defer mock.Close()
+	mock.SetAPIVersions("v25.04.0", "v25.10.0", "v25.10.2")
+	c := connectTestClient(t, mock)
+
+	if paths := mock.ConnectionPaths(); len(paths) != 1 || paths[0] != "/api/v25.10.2" {
+		t.Errorf("connected to %v, want /api/v25.10.2", paths)
 	}
-	c.supportedVersions = []string{"v25.10.0", "v27.0.0"}
-	if !c.HasAPIVersion("v27.0.0") {
-		t.Error("expected v27.0.0 to be reported")
-	}
-	if c.HasAPIVersion("v28.0.0") {
-		t.Error("did not expect v28.0.0 to be reported")
+	if v := c.connectedAPIVersion(); v != (apiVersion{25, 10, 2}) {
+		t.Errorf("connectedAPIVersion() = %v, want v25.10.2", v)
 	}
 }

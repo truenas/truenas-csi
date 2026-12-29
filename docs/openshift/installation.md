@@ -51,6 +51,9 @@ metadata:
 type: Opaque
 stringData:
   api-key: "YOUR-TRUENAS-API-KEY"
+  # The TrueNAS user the API key belongs to. The driver needs it on TrueNAS 28,
+  # and with it logs in with SCRAM from TrueNAS 27 on.
+  username: "YOUR-TRUENAS-USER"
 ```
 
 Apply the secret:

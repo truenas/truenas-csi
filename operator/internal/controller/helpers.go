@@ -17,7 +17,8 @@ func buildTrueNASEnvVars(csi *csiv1alpha1.TrueNASCSI) []corev1.EnvVar {
 		{Name: "CSI_ENDPOINT", Value: CSISocketPath},
 		fieldRefEnvVar("NODE_ID", "spec.nodeName"),
 		configMapEnvVar("TRUENAS_URL", ConfigMapName, "truenasURL", false),
-		secretEnvVar("TRUENAS_API_KEY", csi.Spec.CredentialsSecret, CredentialsSecretKey),
+		secretEnvVar("TRUENAS_API_KEY", csi.Spec.CredentialsSecret, CredentialsSecretKey, false),
+		secretEnvVar("TRUENAS_API_USER", csi.Spec.CredentialsSecret, CredentialsSecretUserKey, true),
 		configMapEnvVar("TRUENAS_DEFAULT_POOL", ConfigMapName, "defaultPool", false),
 		configMapEnvVar("TRUENAS_NFS_SERVER", ConfigMapName, "nfsServer", true),
 		configMapEnvVar("TRUENAS_ISCSI_PORTAL", ConfigMapName, "iscsiPortal", true),
@@ -52,15 +53,17 @@ func configMapEnvVar(name, configMapName, key string, optional bool) corev1.EnvV
 }
 
 // secretEnvVar creates an environment variable from a Secret key
-func secretEnvVar(name, secretName, key string) corev1.EnvVar {
+func secretEnvVar(name, secretName, key string, optional bool) corev1.EnvVar {
+	selector := &corev1.SecretKeySelector{
+		LocalObjectReference: corev1.LocalObjectReference{Name: secretName},
+		Key:                  key,
+	}
+	if optional {
+		selector.Optional = &optional
+	}
 	return corev1.EnvVar{
-		Name: name,
-		ValueFrom: &corev1.EnvVarSource{
-			SecretKeyRef: &corev1.SecretKeySelector{
-				LocalObjectReference: corev1.LocalObjectReference{Name: secretName},
-				Key:                  key,
-			},
-		},
+		Name:      name,
+		ValueFrom: &corev1.EnvVarSource{SecretKeyRef: selector},
 	}
 }
 

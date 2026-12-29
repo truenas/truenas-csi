@@ -15,8 +15,10 @@ type TrueNASCSISpec struct {
 	// +operator-sdk:csv:customresourcedefinitions:type=spec,displayName="TrueNAS URL",xDescriptors="urn:alm:descriptor:com.tectonic.ui:text"
 	TrueNASURL string `json:"truenasURL"`
 
-	// CredentialsSecret is the name of the Secret containing the TrueNAS API key
-	// The secret must have a key named "api-key"
+	// CredentialsSecret is the name of the Secret containing the TrueNAS API key,
+	// under the key "api-key". An optional "username" key names the TrueNAS user the
+	// API key belongs to, which TrueNAS 28 requires; with it the driver logs in with
+	// SCRAM from TrueNAS 27 on.
 	// +kubebuilder:validation:Required
 	// +operator-sdk:csv:customresourcedefinitions:type=spec,displayName="Credentials Secret",xDescriptors="urn:alm:descriptor:io.kubernetes:Secret"
 	CredentialsSecret string `json:"credentialsSecret"`
