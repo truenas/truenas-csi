@@ -310,25 +310,37 @@ func TestCapNVMeRequestSize_StagedDevice(t *testing.T) {
 	}
 }
 
+// At startup every connected volume is capped, found by its subsystem's name: a
+// volume staged by a driver version that kept connector files inside the container
+// has none.
 func TestCapStagedRequestSizes(t *testing.T) {
 	const (
-		staged = "nqn.2011-06.com.truenas:csi-pvc-a"
-		gone   = "nqn.2011-06.com.truenas:csi-pvc-gone"
+		withConnector    = "nqn.2011-06.com.truenas:csi-pvc-a"
+		withoutConnector = "nqn.2011-06.com.truenas:csi-pvc-b"
 	)
 	orig := connectorDir
 	connectorDir = t.TempDir()
 	t.Cleanup(func() { connectorDir = orig })
 	fakeNVMeSysBlock(t, map[string]fakeBlockDev{
-		"nvme0n1": {staged, "32768"},
-		// The name the gone volume recorded, now another disk's.
-		"nvme1n1": {"nqn.2014.08.org.nvmexpress:local-disk", "32768"},
+		"nvme0n1":   {withConnector, "32768"},
+		"nvme0c0n1": {withConnector, "32768"}, // a multipath path device behind it
+		"nvme1n1":   {withoutConnector, "32768"},
+		"nvme2n1":   {"nqn.2014.08.org.nvmexpress:local-disk", "32768"},
+		"nvme3n1":   {"nqn.2011-06.com.other:data", "32768"},
+		"sda":       {"", "32768"},
 	})
 	h := &NVMeOFHandler{log: logr.Discard()}
-	h.persistConnector("pvc-a", &NVMeOFConfig{SubNQN: staged}, "/dev/nvme0n1")
-	h.persistConnector("pvc-gone", &NVMeOFConfig{SubNQN: gone}, "/dev/nvme1n1")
+	h.persistConnector("pvc-a", &NVMeOFConfig{SubNQN: withConnector}, "/dev/nvme0n1")
 
 	h.capStagedRequestSizes()
-	checkMaxSectorsKB(t, map[string]string{"nvme0n1": "1024", "nvme1n1": "32768"})
+	checkMaxSectorsKB(t, map[string]string{
+		"nvme0n1":   "1024",
+		"nvme0c0n1": "1024",
+		"nvme1n1":   "1024",
+		"nvme2n1":   "32768",
+		"nvme3n1":   "32768",
+		"sda":       "32768",
+	})
 }
 
 func TestNVMeConnectArgs_WithDHCHAP(t *testing.T) {

@@ -16,8 +16,8 @@ import (
 )
 
 // Volumes staged by driver versions that kept connector files inside the container
-// have none after an upgrade. Their sessions are found by the name the controller
-// gives every volume's target or subsystem.
+// have none after an upgrade. Their sessions, and from those their devices, are
+// found by the name the controller gives every volume's target or subsystem.
 const (
 	unstageVolumeID  = "tank/k8s/pvc-abc"
 	unstageIQNBase   = "iqn.2005-10.org.freenas.ctl"
@@ -41,24 +41,37 @@ func TestVolumeTargetNames_AreStable(t *testing.T) {
 	}
 }
 
-// fakeISCSISession is a session for fakeISCSISysfs: its target and the portal
-// (address, port) of each of its connections.
+// fakeISCSISession is a session for fakeISCSISysfs: its target, the portal
+// (address, port) of each of its connections, and the disks of its LUNs, by LUN.
 type fakeISCSISession struct {
 	targetIQN string
 	portals   [][2]string
+	disks     map[int]string
 }
 
-// fakeISCSISysfs points iscsiSysSessionDir and iscsiSysConnectionDir at temporary
-// directories holding the given sessions, keyed by session number. Restored
-// automatically at test cleanup.
-func fakeISCSISysfs(t *testing.T, sessions map[string]fakeISCSISession) {
+// fakeDisk is a block device for fakeISCSISysfs: the devices built on it, and its
+// device-mapper uuid if it is one.
+type fakeDisk struct {
+	holders []string
+	dmUUID  string
+}
+
+// fakeISCSISysfs points the iSCSI sysfs directories at temporary ones holding the
+// given sessions, keyed by session number, and block devices, keyed by name, with
+// no SCSI hosts. Restored automatically at test cleanup.
+func fakeISCSISysfs(t *testing.T, sessions map[string]fakeISCSISession, disks ...map[string]fakeDisk) {
 	t.Helper()
-	sessionDir, connectionDir := t.TempDir(), t.TempDir()
+	sessionDir, connectionDir, blockDir, hostDir := t.TempDir(), t.TempDir(), t.TempDir(), t.TempDir()
 	write := func(path, value string) {
 		if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
 			t.Fatal(err)
 		}
 		if err := os.WriteFile(path, []byte(value+"\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	mkdir := func(path string) {
+		if err := os.MkdirAll(path, 0o755); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -69,10 +82,27 @@ func fakeISCSISysfs(t *testing.T, sessions map[string]fakeISCSISession) {
 			write(filepath.Join(conn, iscsiSysPersistentAddress), portal[0])
 			write(filepath.Join(conn, iscsiSysPersistentPort), portal[1])
 		}
+		for lun, disk := range s.disks {
+			// <session>/device/target<H:C:T>/<H:C:T:L>/block/<disk>, host 7.
+			mkdir(filepath.Join(sessionDir, iscsiSysSessionPrefix+id, "device", "target7:0:0", fmt.Sprintf("7:0:0:%d", lun), "block", disk))
+		}
 	}
-	origSessions, origConnections := iscsiSysSessionDir, iscsiSysConnectionDir
-	iscsiSysSessionDir, iscsiSysConnectionDir = sessionDir, connectionDir
-	t.Cleanup(func() { iscsiSysSessionDir, iscsiSysConnectionDir = origSessions, origConnections })
+	for _, set := range disks {
+		for name, d := range set {
+			mkdir(filepath.Join(blockDir, name, sysBlockHolders))
+			for _, h := range d.holders {
+				mkdir(filepath.Join(blockDir, name, sysBlockHolders, h))
+			}
+			if d.dmUUID != "" {
+				write(filepath.Join(blockDir, name, sysBlockDMUUID), d.dmUUID)
+			}
+		}
+	}
+	origSessions, origConnections, origBlock, origHosts := iscsiSysSessionDir, iscsiSysConnectionDir, iscsiSysBlockDir, iscsiSysSCSIHostDir
+	iscsiSysSessionDir, iscsiSysConnectionDir, iscsiSysBlockDir, iscsiSysSCSIHostDir = sessionDir, connectionDir, blockDir, hostDir
+	t.Cleanup(func() {
+		iscsiSysSessionDir, iscsiSysConnectionDir, iscsiSysBlockDir, iscsiSysSCSIHostDir = origSessions, origConnections, origBlock, origHosts
+	})
 }
 
 // recordedLogout is a call to logoutISCSITarget.
@@ -241,7 +271,9 @@ func TestNodeUnstageVolume_LogsOutRawBlockISCSIVolumeWithoutConnector(t *testing
 	checkLoggedOutOfVolumeTarget(t, *logouts)
 }
 
-func TestHandlerForUnstage_RecoversProtocolFromSession(t *testing.T) {
+// Unstage and expansion both find a raw block volume without a connector file by its
+// session; the block handlers then find its device the same way.
+func TestHandlerForVolume_RecoversProtocolFromSession(t *testing.T) {
 	const stagingPath = "/var/lib/kubelet/plugins/kubernetes.io/csi/csi.truenas.io/abc/globalmount"
 
 	tests := []struct {
@@ -274,12 +306,8 @@ func TestHandlerForUnstage_RecoversProtocolFromSession(t *testing.T) {
 			fakeNVMeSysfs(t, tt.nvmeCtrls)
 			ns, _ := newTestNodeServer(t, nil)
 
-			if got := ns.handlerForUnstage(unstageVolumeID, stagingPath).Protocol(); got != tt.want {
-				t.Errorf("handlerForUnstage() protocol = %q, want %q", got, tt.want)
-			}
-			// Expansion keeps the NFS fallback: NVMe-oF's Expand needs a connector file.
-			if got := ns.handlerForVolume(unstageVolumeID, stagingPath).Protocol(); got != ProtocolNFS {
-				t.Errorf("handlerForVolume() protocol = %q, want %q", got, ProtocolNFS)
+			if got := ns.handlerForVolume(unstageVolumeID, stagingPath).Protocol(); got != tt.want {
+				t.Errorf("handlerForVolume() protocol = %q, want %q", got, tt.want)
 			}
 		})
 	}
@@ -369,5 +397,243 @@ func TestNVMeNQNNamedFor(t *testing.T) {
 				t.Errorf("nvmeNQNNamedFor(%q, %q) = %v, want %v", tt.subnqn, tt.subsys, got, tt.want)
 			}
 		})
+	}
+}
+
+// Disk names no machine running the tests has, so nothing reaches a real device.
+const (
+	unstageDiskA     = "sdzy"
+	unstageDiskB     = "sdzx"
+	unstageLUN1Disk  = "sdzw"
+	unstageMultipath = "dm-990"
+)
+
+// Two paths to the volume's target, each with the disk of LUN 0, the first also
+// with a LUN 1 disk the volume does not use, beside sessions to other targets.
+func volumeSessionsWithDisks() map[string]fakeISCSISession {
+	sessions := volumeSessionsAmongOthers()
+	one, two := sessions["1"], sessions["2"]
+	one.disks = map[int]string{1: unstageLUN1Disk, 0: unstageDiskA}
+	two.disks = map[int]string{0: unstageDiskB}
+	sessions["1"], sessions["2"] = one, two
+	return sessions
+}
+
+func readISCSIConnectorFile(t *testing.T) string {
+	t.Helper()
+	data, err := os.ReadFile(connectorPath(unstageVolumeID))
+	if err != nil {
+		t.Fatalf("connector file was not written back: %v", err)
+	}
+	return string(data)
+}
+
+func TestISCSILoadConnector_RecoversFromSession(t *testing.T) {
+	useTempConnectorDir(t)
+	fakeISCSISysfs(t, volumeSessionsWithDisks())
+	h := &ISCSIHandler{log: logr.Discard()}
+
+	connector, err := h.loadConnector(unstageVolumeID)
+	if err != nil || connector == nil {
+		t.Fatalf("loadConnector() = %v, %v, want a connector recovered from the session", connector, err)
+	}
+	if connector.TargetIqn != unstageTargetIQN || !slices.Equal(connector.TargetPortals, []string{"10.0.0.1:3260", "10.0.0.2:3260"}) {
+		t.Errorf("target = %s at %v, want %s at both portals", connector.TargetIqn, connector.TargetPortals, unstageTargetIQN)
+	}
+	if connector.MountTargetDevice == nil || connector.MountTargetDevice.Name != unstageDiskA ||
+		len(connector.Devices) != 1 || connector.Devices[0].Name != unstageDiskA {
+		t.Errorf("devices = %+v, %+v, want the LUN 0 disk %s", connector.MountTargetDevice, connector.Devices, unstageDiskA)
+	}
+	if file := readISCSIConnectorFile(t); !strings.Contains(file, unstageTargetIQN) || !strings.Contains(file, unstageDiskA) {
+		t.Errorf("connector file %s does not name the target and the disk", file)
+	}
+}
+
+// Staging mounts the multipath device built on the session disks, so that is the
+// volume's device; a device-mapper device of another kind is not.
+func TestISCSILoadConnector_RecoversMultipathDevice(t *testing.T) {
+	useTempConnectorDir(t)
+	h := &ISCSIHandler{log: logr.Discard()}
+
+	fakeISCSISysfs(t, volumeSessionsWithDisks(), map[string]fakeDisk{
+		unstageDiskA:     {holders: []string{"dm-991", unstageMultipath}},
+		unstageDiskB:     {holders: []string{unstageMultipath}},
+		"dm-991":         {dmUUID: "LVM-abcdef"},
+		unstageMultipath: {dmUUID: multipathUUIDPrefix + "36589cfc000000"},
+	})
+	connector, err := h.loadConnector(unstageVolumeID)
+	if err != nil || connector == nil || connector.MountTargetDevice == nil || connector.MountTargetDevice.Name != unstageMultipath {
+		t.Fatalf("loadConnector() = %+v, %v, want the multipath device %s", connector, err, unstageMultipath)
+	}
+
+	useTempConnectorDir(t)
+	fakeISCSISysfs(t, volumeSessionsWithDisks(), map[string]fakeDisk{
+		unstageDiskA: {holders: []string{"dm-991"}},
+		"dm-991":     {dmUUID: "LVM-abcdef"},
+	})
+	connector, err = h.loadConnector(unstageVolumeID)
+	if err != nil || connector == nil || connector.MountTargetDevice == nil || connector.MountTargetDevice.Name != unstageDiskA {
+		t.Fatalf("loadConnector() = %+v, %v, want the disk %s", connector, err, unstageDiskA)
+	}
+}
+
+func TestISCSILoadConnector_NoConnectorNoSession(t *testing.T) {
+	useTempConnectorDir(t)
+	fakeISCSISysfs(t, nil)
+	h := &ISCSIHandler{log: logr.Discard()}
+
+	if connector, err := h.loadConnector(unstageVolumeID); connector != nil || err != nil {
+		t.Errorf("loadConnector() = %+v, %v, want nothing", connector, err)
+	}
+	// Logged in, but the LUN's disk is not attached: report it rather than guess.
+	sessions := volumeSessionsAmongOthers()
+	fakeISCSISysfs(t, sessions)
+	if _, err := h.loadConnector(unstageVolumeID); err == nil {
+		t.Error("loadConnector() with no disk attached = nil error, want one")
+	}
+	// A disk of another LUN is not the volume's.
+	one := sessions["1"]
+	one.disks = map[int]string{1: unstageLUN1Disk}
+	sessions["1"] = one
+	fakeISCSISysfs(t, sessions)
+	if connector, err := h.loadConnector(unstageVolumeID); err == nil {
+		t.Errorf("loadConnector() with only a LUN 1 disk = %+v, want an error", connector)
+	}
+}
+
+// A raw block volume published again without being staged again (for a second pod
+// on the node) finds its device from its session and gets its connector file back.
+func TestISCSIPublishBlockVolume_RecoversConnector(t *testing.T) {
+	useTempConnectorDir(t)
+	fakeISCSISysfs(t, volumeSessionsWithDisks())
+	ns, _ := newTestNodeServer(t, nil)
+	req := &PublishRequest{VolumeID: unstageVolumeID, TargetPath: filepath.Join(t.TempDir(), "block"), IsBlockVolume: true}
+
+	// The fake disk has no device file, so publishing stops there: after the
+	// device was found.
+	err := ns.iscsiHandler.Publish(context.Background(), req)
+	if err == nil || !strings.Contains(err.Error(), "/dev/"+unstageDiskA) {
+		t.Fatalf("Publish() = %v, want it to reach the recovered device /dev/%s", err, unstageDiskA)
+	}
+	readISCSIConnectorFile(t)
+
+	useTempConnectorDir(t)
+	fakeISCSISysfs(t, nil)
+	if err := ns.iscsiHandler.Publish(context.Background(), req); err == nil || !strings.Contains(err.Error(), "no session") {
+		t.Errorf("Publish() without connector or session = %v, want an error saying so", err)
+	}
+}
+
+// Growing a filesystem needs its device. Reporting success without it left the
+// filesystem its old size while the claim showed the new one.
+func TestISCSIExpand_FilesystemWithoutDevice(t *testing.T) {
+	useTempConnectorDir(t)
+	fakeISCSISysfs(t, nil)
+	ns, _ := newTestNodeServer(t, nil)
+
+	fsReq := &ExpandRequest{VolumeID: unstageVolumeID, VolumePath: t.TempDir(), CapacityBytes: 2 << 30}
+	if _, err := ns.iscsiHandler.Expand(context.Background(), fsReq); err == nil {
+		t.Error("Expand() of a filesystem volume with no device = nil, want an error")
+	}
+	// A raw block volume has no filesystem to grow; the rescans are the whole job.
+	blockReq := &ExpandRequest{VolumeID: unstageVolumeID, VolumePath: t.TempDir(), CapacityBytes: 2 << 30, IsBlockVolume: true}
+	if _, err := ns.iscsiHandler.Expand(context.Background(), blockReq); err != nil {
+		t.Errorf("Expand() of a raw block volume = %v, want nil", err)
+	}
+
+	// With the volume's session, Expand finds the device and writes the connector
+	// file back.
+	fakeISCSISysfs(t, volumeSessionsWithDisks())
+	if _, err := ns.iscsiHandler.Expand(context.Background(), blockReq); err != nil {
+		t.Errorf("Expand() of a raw block volume with its session = %v, want nil", err)
+	}
+	readISCSIConnectorFile(t)
+}
+
+// fakeNVMeVolume makes the node connected to the volume's subsystem, with namespace
+// device nvme1n1 present, plus a controller of another volume and a PCIe drive.
+func fakeNVMeVolume(t *testing.T) string {
+	t.Helper()
+	fakeNVMeSysfs(t, map[string]map[string]string{
+		"nvme0": {nvmeSysSubsysNQN: "nqn.2014.08.org.nvmexpress:uuid:local-pcie-drive", "nvme0n1": ""},
+		"nvme1": {nvmeSysSubsysNQN: unstageSubNQN, "nvme1n1": ""},
+		"nvme2": {nvmeSysSubsysNQN: unstageLongerSubNQN, "nvme2n1": ""},
+	})
+	dev := t.TempDir()
+	for _, name := range []string{"nvme0n1", "nvme1n1", "nvme2n1"} {
+		if err := os.WriteFile(filepath.Join(dev, name), nil, 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	orig := nvmeDevDir
+	nvmeDevDir = dev
+	t.Cleanup(func() { nvmeDevDir = orig })
+	return filepath.Join(dev, "nvme1n1")
+}
+
+func TestNVMeConnectorInfo_RecoversFromSubsystem(t *testing.T) {
+	useTempConnectorDir(t)
+	device := fakeNVMeVolume(t)
+	h := &NVMeOFHandler{log: logr.Discard()}
+
+	info, err := h.connectorInfo(unstageVolumeID)
+	if err != nil || info == nil || info.SubNQN != unstageSubNQN || info.DevicePath != device {
+		t.Fatalf("connectorInfo() = %+v, %v, want %s at %s", info, err, unstageSubNQN, device)
+	}
+	if saved := h.loadConnector(unstageVolumeID); saved == nil || saved.SubNQN != unstageSubNQN || saved.DevicePath != device {
+		t.Errorf("connector file = %+v, want it written back", saved)
+	}
+}
+
+// The case that failed: a raw block volume published again without being staged
+// again.
+func TestNVMePublishBlockVolume_RecoversConnector(t *testing.T) {
+	useTempConnectorDir(t)
+	device := fakeNVMeVolume(t)
+	ns, fake := newTestNodeServer(t, nil)
+	target := filepath.Join(t.TempDir(), "block")
+
+	req := &PublishRequest{VolumeID: unstageVolumeID, TargetPath: target, IsBlockVolume: true}
+	if err := ns.nvmeofHandler.Publish(context.Background(), req); err != nil {
+		t.Fatalf("Publish() = %v", err)
+	}
+	if !slices.ContainsFunc(fake.GetLog(), func(a mount.FakeAction) bool {
+		return a.Action == mount.FakeActionMount && a.Source == device && a.Target == target
+	}) {
+		t.Errorf("%s was not bind-mounted at %s, actions: %v", device, target, fake.GetLog())
+	}
+}
+
+func TestNVMeExpand_RecoversConnector(t *testing.T) {
+	useTempConnectorDir(t)
+	fakeNVMeVolume(t)
+	mockNVMeExec(t)
+	ns, _ := newTestNodeServer(t, nil)
+
+	req := &ExpandRequest{VolumeID: unstageVolumeID, CapacityBytes: 2 << 30, IsBlockVolume: true}
+	if _, err := ns.nvmeofHandler.Expand(context.Background(), req); err != nil {
+		t.Fatalf("Expand() = %v, want the device found from the subsystem", err)
+	}
+
+	useTempConnectorDir(t)
+	fakeNVMeSysfs(t, nil)
+	if _, err := ns.nvmeofHandler.Expand(context.Background(), req); err == nil {
+		t.Error("Expand() with no connector file and no subsystem = nil, want an error")
+	}
+}
+
+func TestNVMeNQNNamesVolume(t *testing.T) {
+	tests := map[string]bool{
+		unstageSubNQN:                                      true,
+		"nqn.2011-06.com.truenas:csi-pvc-a":                true,
+		"nqn.2014.08.org.nvmexpress:uuid:local-pcie-drive": false,
+		"nqn.2011-06.com.other:data":                       false,
+		"nqn.2011-06.com.truenas:x-csi-pvc-a":              false,
+		"no-colon-csi-pvc":                                 false,
+	}
+	for nqn, want := range tests {
+		if got := nvmeNQNNamesVolume(nqn); got != want {
+			t.Errorf("nvmeNQNNamesVolume(%q) = %v, want %v", nqn, got, want)
+		}
 	}
 }

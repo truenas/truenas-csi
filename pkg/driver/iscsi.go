@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io/fs"
 	"net"
 	"os"
 	"os/exec"
@@ -50,7 +51,7 @@ const (
 // be backed by a host path in the node plugin's pod spec: it records which protocol
 // and target each staged volume uses, and NodeUnstageVolume gets no publish context
 // to fall back on, so losing it on a container restart strands staged volumes (see
-// handlerForUnstage for the recovery path). Overridable in tests.
+// handlerForVolume for the recovery path). Overridable in tests.
 var connectorDir = "/var/lib/truenas-csi/connectors"
 
 var (
@@ -58,6 +59,11 @@ var (
 	// their connections; overridable in tests.
 	iscsiSysSessionDir    = "/sys/class/iscsi_session"
 	iscsiSysConnectionDir = "/sys/class/iscsi_connection"
+
+	// iscsiSysBlockDir lists the node's block devices, and iscsiSysSCSIHostDir its
+	// SCSI hosts; overridable in tests.
+	iscsiSysBlockDir    = "/sys/block"
+	iscsiSysSCSIHostDir = "/sys/class/scsi_host"
 )
 
 const (
@@ -70,6 +76,24 @@ const (
 	iscsiSysTargetName        = "targetname"
 	iscsiSysPersistentAddress = "persistent_address"
 	iscsiSysPersistentPort    = "persistent_port"
+
+	// iscsiSysSessionLUN0Disks matches, under a session's directory, the disk of
+	// the session's LUN 0 (<host>:<channel>:<target>:<lun>), the one LUN the
+	// controller exports for each volume.
+	iscsiSysSessionLUN0Disks = "device/target*/*:0/block/*"
+
+	// Under a disk in iscsiSysBlockDir: the devices built on it, the uuid of a
+	// device-mapper device among them, and the file that makes the kernel read
+	// the disk's size again.
+	sysBlockHolders = "holders"
+	sysBlockDMUUID  = "dm/uuid"
+	sysBlockRescan  = "device/rescan"
+
+	// multipathUUIDPrefix starts the device-mapper uuid of a multipath device.
+	multipathUUIDPrefix = "mpath-"
+
+	// sysSCSIHostScan is the file of a SCSI host that makes it look for new LUNs.
+	sysSCSIHostScan = "scan"
 )
 
 // ISCSIHandler implements the ProtocolHandler interface for iSCSI volumes
@@ -426,8 +450,17 @@ func iscsiVolumeSessions(volumeID string) ([]iscsiSession, error) {
 // to and the portals they use, or an empty IQN when there is none.
 func iscsiVolumeTarget(volumeID string) (string, []string, error) {
 	sessions, err := iscsiVolumeSessions(volumeID)
-	if err != nil || len(sessions) == 0 {
+	if err != nil {
 		return "", nil, err
+	}
+	return iscsiSessionsTarget(sessions)
+}
+
+// iscsiSessionsTarget returns the one target sessions are logged in to and the
+// portals they use, or an empty IQN when there are no sessions.
+func iscsiSessionsTarget(sessions []iscsiSession) (string, []string, error) {
+	if len(sessions) == 0 {
+		return "", nil, nil
 	}
 	iqn := sessions[0].targetIQN
 	var portals []string
@@ -476,6 +509,101 @@ func iscsiSessionPortals(id string) ([]string, error) {
 		return nil, errors.New("no connection, so no portal to log out of")
 	}
 	return portals, nil
+}
+
+// iscsiSessionsDevice returns the block device staging uses for the LUN sessions
+// expose: the multipath device built on the session disks if there is one, else
+// the disk. It returns "" when no disk is attached.
+func iscsiSessionsDevice(sessions []iscsiSession) string {
+	var disk string
+	for _, s := range sessions {
+		matches, _ := filepath.Glob(filepath.Join(iscsiSysSessionDir, iscsiSysSessionPrefix+s.id, iscsiSysSessionLUN0Disks))
+		for _, m := range matches {
+			name := filepath.Base(m)
+			if holder := multipathHolder(name); holder != "" {
+				return holder
+			}
+			if disk == "" {
+				disk = name
+			}
+		}
+	}
+	return disk
+}
+
+// multipathHolder returns the multipath device built on disk, or "" if there is
+// none.
+func multipathHolder(disk string) string {
+	holders, err := os.ReadDir(filepath.Join(iscsiSysBlockDir, disk, sysBlockHolders))
+	if err != nil {
+		return ""
+	}
+	for _, h := range holders {
+		uuid, err := os.ReadFile(filepath.Join(iscsiSysBlockDir, h.Name(), sysBlockDMUUID))
+		if err == nil && strings.HasPrefix(strings.TrimSpace(string(uuid)), multipathUUIDPrefix) {
+			return h.Name()
+		}
+	}
+	return ""
+}
+
+// loadConnector returns the volume's connector: read from its connector file, or,
+// when there is none, recovered from the node's session to the volume's target. It
+// returns nil when there is neither.
+func (h *ISCSIHandler) loadConnector(volumeID string) (*iscsilib.Connector, error) {
+	cpath := connectorPath(volumeID)
+	connector, err := iscsilib.GetConnectorFromFile(cpath)
+	if err == nil {
+		return connector, nil
+	}
+	if !errors.Is(err, fs.ErrNotExist) {
+		// The file is there but fails csi-lib-iscsi's checks, which look its
+		// devices up with lsblk. The device names it records still serve.
+		if direct := h.readConnectorDirect(cpath); direct != nil {
+			h.log.V(LogLevelDebug).Info("GetConnectorFromFile failed, using the connector file as written", "path", cpath, "error", err)
+			return direct, nil
+		}
+		return nil, err
+	}
+	return h.recoverConnector(volumeID)
+}
+
+// recoverConnector rebuilds the connector of a volume that has no connector file
+// (staged by a driver version that kept connector files inside the container, or
+// whose file was lost) from the node's session to the target named for the volume,
+// and writes the file back so later operations find it. It returns nil when the
+// node has no such session.
+func (h *ISCSIHandler) recoverConnector(volumeID string) (*iscsilib.Connector, error) {
+	sessions, err := iscsiVolumeSessions(volumeID)
+	if err != nil || len(sessions) == 0 {
+		return nil, err
+	}
+	iqn, portals, err := iscsiSessionsTarget(sessions)
+	if err != nil {
+		return nil, err
+	}
+	device := iscsiSessionsDevice(sessions)
+	if device == "" {
+		return nil, fmt.Errorf("logged in to %s, but no disk of the volume's LUN is attached", iqn)
+	}
+
+	// Shaped as Stage writes it, so it reads back the same way.
+	connector := h.buildConnector(volumeID, &ISCSIConfig{TargetIQN: iqn, TargetPortal: portals[0]})
+	connector.TargetPortals = portals
+	connector.MountTargetDevice = &iscsilib.Device{Name: device}
+	connector.Devices = []iscsilib.Device{{Name: device}}
+
+	cpath := connectorPath(volumeID)
+	if err := iscsilib.PersistConnector(connector, cpath); err != nil {
+		h.log.Info("Failed to write the connector file recovered from the volume's session", "volumeId", volumeID, "error", err)
+		return connector, nil
+	}
+	h.log.Info("No connector file for volume, recovered it from the volume's iSCSI session",
+		"volumeId", volumeID, "targetIqn", iqn, "device", device)
+	if loaded, err := iscsilib.GetConnectorFromFile(cpath); err == nil {
+		return loaded, nil
+	}
+	return connector, nil
 }
 
 // logoutISCSITarget logs out of every portal of a target and drops its node
@@ -590,11 +718,12 @@ func (h *ISCSIHandler) Publish(ctx context.Context, req *PublishRequest) error {
 
 // publishBlockVolume handles publishing raw block volumes
 func (h *ISCSIHandler) publishBlockVolume(ctx context.Context, req *PublishRequest) error {
-	// Get device path from connector file
-	cpath := connectorPath(req.VolumeID)
-	connector, err := iscsilib.GetConnectorFromFile(cpath)
+	connector, err := h.loadConnector(req.VolumeID)
 	if err != nil {
 		return fmt.Errorf("failed to load connector for block volume: %w", err)
+	}
+	if connector == nil {
+		return fmt.Errorf("no connector file for block volume %s, and the node has no session to its target", req.VolumeID)
 	}
 
 	if len(connector.Devices) == 0 {
@@ -676,11 +805,11 @@ func (h *ISCSIHandler) Unpublish(ctx context.Context, req *UnpublishRequest) err
 func (h *ISCSIHandler) Expand(ctx context.Context, req *ExpandRequest) (*ExpandResult, error) {
 	h.log.V(LogLevelDebug).Info("iSCSI Expand", "volumeId", req.VolumeID, "volumePath", req.VolumePath)
 
-	// Load connector to get device info
-	cpath := connectorPath(req.VolumeID)
-	connector, err := iscsilib.GetConnectorFromFile(cpath)
-	if err != nil {
-		h.log.Info("Failed to load connector for expand", "error", err)
+	// The rescans below run even when the device is unknown; growing the
+	// filesystem needs it.
+	connector, loadErr := h.loadConnector(req.VolumeID)
+	if loadErr != nil {
+		h.log.Info("Failed to load connector for expand", "volumeId", req.VolumeID, "error", loadErr)
 	}
 
 	if connector != nil {
@@ -707,7 +836,7 @@ func (h *ISCSIHandler) Expand(ctx context.Context, req *ExpandRequest) (*ExpandR
 	if connector != nil && len(connector.Devices) > 0 {
 		devicePath = fmt.Sprintf("/dev/%s", connector.Devices[0].Name)
 		// Rescan this device specifically
-		rescanPath := fmt.Sprintf("/sys/block/%s/device/rescan", connector.Devices[0].Name)
+		rescanPath := filepath.Join(iscsiSysBlockDir, connector.Devices[0].Name, sysBlockRescan)
 		if err := os.WriteFile(rescanPath, []byte("1\n"), 0o200); err != nil {
 			h.log.V(LogLevelTrace).Info("Failed to rescan device", "error", err)
 		}
@@ -720,6 +849,15 @@ func (h *ISCSIHandler) Expand(ctx context.Context, req *ExpandRequest) (*ExpandR
 	if req.IsBlockVolume {
 		h.log.V(LogLevelDebug).Info("Raw block volume, skipping filesystem resize", "volumeId", req.VolumeID, "device", devicePath)
 		return &ExpandResult{CapacityBytes: req.CapacityBytes}, nil
+	}
+
+	// Without the device the filesystem cannot grow. Reporting success anyway would
+	// leave the volume its old size while the claim shows the new one.
+	if devicePath == "" && req.VolumePath != "" {
+		if loadErr != nil {
+			return nil, fmt.Errorf("cannot grow the filesystem of volume %s, its device is unknown: %w", req.VolumeID, loadErr)
+		}
+		return nil, fmt.Errorf("cannot grow the filesystem of volume %s: no connector file names its device, and the node has no session to its target", req.VolumeID)
 	}
 
 	// Resize filesystem
@@ -739,15 +877,14 @@ func (h *ISCSIHandler) Expand(ctx context.Context, req *ExpandRequest) (*ExpandR
 
 // rescanSCSIHosts triggers a rescan of all SCSI hosts
 func (h *ISCSIHandler) rescanSCSIHosts() {
-	hostDir := "/sys/class/scsi_host"
-	entries, err := os.ReadDir(hostDir)
+	entries, err := os.ReadDir(iscsiSysSCSIHostDir)
 	if err != nil {
 		h.log.V(LogLevelTrace).Info("Failed to read SCSI hosts", "error", err)
 		return
 	}
 
 	for _, entry := range entries {
-		scanPath := filepath.Join(hostDir, entry.Name(), "scan")
+		scanPath := filepath.Join(iscsiSysSCSIHostDir, entry.Name(), sysSCSIHostScan)
 		if err := os.WriteFile(scanPath, []byte("- - -"), 0o200); err != nil {
 			h.log.V(LogLevelTrace).Info("Failed to scan SCSI host", "host", entry.Name(), "error", err)
 		}
