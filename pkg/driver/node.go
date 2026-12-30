@@ -112,27 +112,14 @@ func (s *NodeServer) getHandler(publishContext map[string]string) (ProtocolHandl
 	}
 }
 
-// handlerForVolume picks the protocol handler for NodeExpandVolume, which gets no
-// publish context: the one named by the volume's connector file or its mount, else
-// NFS, whose Expand does nothing. Unlike handlerForUnstage it does not look for a
-// session: NVMe-oF's Expand cannot work without a connector file, so a raw block
-// volume without one keeps the NFS fallback here.
+// handlerForVolume picks the protocol handler for NodeUnstageVolume and
+// NodeExpandVolume, which get no publish context. It falls back to NFS, whose
+// Unstage and Expand do nothing, only when nothing shows the volume is a block
+// volume: no connector file, no block device mounted at path, and no session to a
+// target or subsystem named for the volume. A raw block volume has nothing mounted
+// at its staging path, so without a connector file its session is the only sign it
+// was staged; the block handlers then find its device from that session too.
 func (s *NodeServer) handlerForVolume(volumeID, path string) ProtocolHandler {
-	if handler := s.handlerFromConnectorOrMount(volumeID, path); handler != nil {
-		return handler
-	}
-	s.driver.Log().V(LogLevelDebug).Info("No connector file and nothing mounted for volume, treating it as NFS",
-		"volumeId", volumeID, "path", path)
-	return s.nfsHandler
-}
-
-// handlerForUnstage picks the protocol handler for NodeUnstageVolume, which gets no
-// publish context. It falls back to NFS, whose Unstage does nothing, only when
-// nothing shows the volume is a block volume: no connector file, no block device
-// mounted at path, and no session to a target or subsystem named for the volume. A
-// raw block volume has nothing mounted at its staging path, so without a connector
-// file its session is the only sign it was staged.
-func (s *NodeServer) handlerForUnstage(volumeID, path string) ProtocolHandler {
 	if handler := s.handlerFromConnectorOrMount(volumeID, path); handler != nil {
 		return handler
 	}
@@ -386,7 +373,7 @@ func (s *NodeServer) NodeUnstageVolume(ctx context.Context, req *csi.NodeUnstage
 
 	// No publish context here: pick the handler from the connector file, or from the
 	// staging mount or the volume's session when the connector file is gone.
-	handler := s.handlerForUnstage(req.VolumeId, req.StagingTargetPath)
+	handler := s.handlerForVolume(req.VolumeId, req.StagingTargetPath)
 
 	// Build unstage request
 	unstageReq := &UnstageRequest{

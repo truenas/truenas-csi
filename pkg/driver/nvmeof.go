@@ -27,6 +27,9 @@ var (
 	// nvmeSysBlockDir lists the node's block devices; overridable in tests.
 	nvmeSysBlockDir = "/sys/block"
 
+	// nvmeDevDir holds the node's device files; overridable in tests.
+	nvmeDevDir = "/dev"
+
 	// nvmeHostIDNamespace is the UUIDv5 namespace for host IDs derived from a node
 	// name and a host NQN. Changing it changes every derived host ID.
 	nvmeHostIDNamespace = uuid.MustParse("c4e7f11c-b68c-43c0-9299-84d7f104cced")
@@ -330,7 +333,7 @@ func (h *NVMeOFHandler) capNVMeRequestSize(volumeID, subnqn, devicePath string) 
 		if err := os.WriteFile(attr, []byte(strconv.Itoa(maxKB)), 0o644); err != nil {
 			return fmt.Errorf("failed to cap the request size of %s at %d KiB: %w", dev, maxKB, err)
 		}
-		h.log.V(LogLevelInfo).Info("Capped NVMe-oF request size", "volumeId", volumeID, "device", dev, "fromKiB", current, "toKiB", maxKB)
+		h.log.V(LogLevelInfo).Info("Capped NVMe-oF request size", "volumeId", volumeID, "subnqn", subnqn, "device", dev, "fromKiB", current, "toKiB", maxKB)
 	}
 	return nil
 }
@@ -356,24 +359,47 @@ func nvmeBlockDevicesBySubsysNQN(subnqn string) []string {
 	return devices
 }
 
-// capStagedRequestSizes caps the request size of the NVMe-oF volumes staged
+// capStagedRequestSizes caps the request size of the NVMe-oF volumes connected
 // before the node plugin started, since an upgraded node does not stage them
-// again. Only devices still connected to a volume's subsystem are touched: the
-// recorded device name may since belong to another disk.
+// again. The volumes are found by the name the controller gives every volume's
+// subsystem, not by their connector files: volumes staged by driver versions that
+// kept those files inside the container have none. A subsystem of another storage
+// system named the same way is capped too, which costs it throughput, not
+// correctness.
 func (h *NVMeOFHandler) capStagedRequestSizes() {
-	paths, err := filepath.Glob(filepath.Join(connectorDir, "*"+nvmeConnectorExt))
-	if err != nil {
-		return
+	for _, subnqn := range nvmeConnectedVolumeSubsystems() {
+		if err := h.capNVMeRequestSize("", subnqn, ""); err != nil {
+			h.log.Error(err, "Failed to cap the request size of a connected NVMe-oF volume", "subnqn", subnqn)
+		}
 	}
-	for _, path := range paths {
-		info := h.readConnector(path)
-		if info == nil {
+}
+
+// nvmeConnectedVolumeSubsystems returns the NQNs of the subsystems behind the
+// node's block devices that are named the way the controller names a volume's
+// subsystem.
+func nvmeConnectedVolumeSubsystems() []string {
+	entries, err := os.ReadDir(nvmeSysBlockDir)
+	if err != nil {
+		return nil
+	}
+	var found []string
+	for _, e := range entries {
+		data, err := os.ReadFile(filepath.Join(nvmeSysBlockDir, e.Name(), nvmeSysBlockSubsysNQN))
+		if err != nil {
 			continue
 		}
-		if err := h.capNVMeRequestSize(info.VolumeID, info.SubNQN, ""); err != nil {
-			h.log.Error(err, "Failed to cap the request size of a staged NVMe-oF volume", "volumeId", info.VolumeID)
+		if nqn := strings.TrimSpace(string(data)); nvmeNQNNamesVolume(nqn) && !slices.Contains(found, nqn) {
+			found = append(found, nqn)
 		}
 	}
+	return found
+}
+
+// nvmeNQNNamesVolume reports whether subnqn has the form TrueNAS gives a volume's
+// subsystem: "<basenqn>:" and a name starting with volumeTargetNamePrefix.
+func nvmeNQNNamesVolume(subnqn string) bool {
+	i := strings.LastIndex(subnqn, ":")
+	return i >= 0 && strings.HasPrefix(subnqn[i+1:], volumeTargetNamePrefix)
 }
 
 // nvmeDisconnect disconnects all controllers for a subsystem NQN. Safe because the
@@ -475,7 +501,7 @@ func nvmeDeviceBySubsysNQN(subnqn string) string {
 		for _, ns := range nsEntries {
 			name := ns.Name()
 			if strings.HasPrefix(name, ctrl+"n") {
-				devPath := "/dev/" + name
+				devPath := filepath.Join(nvmeDevDir, name)
 				if _, err := os.Stat(devPath); err == nil {
 					return devPath
 				}
@@ -601,20 +627,15 @@ func (h *NVMeOFHandler) cleanupNVMeSession(ctx context.Context, volumeID string)
 		subnqn = info.SubNQN
 	}
 	if subnqn == "" {
-		found, err := nvmeVolumeSubsystems(volumeID)
+		found, err := nvmeVolumeSubsystem(volumeID)
 		if err != nil {
 			return fmt.Errorf("no connector file names the NVMe-oF subsystem of volume %s, and looking for it by name failed: %w", volumeID, err)
 		}
-		switch len(found) {
-		case 0:
-		case 1:
-			subnqn = found[0]
+		if found != "" {
 			h.log.Info("No connector file for volume, disconnecting its NVMe-oF subsystem found by name",
-				"volumeId", volumeID, "subnqn", subnqn)
-		default:
-			return fmt.Errorf("no connector file names the NVMe-oF subsystem of volume %s, and the node is connected to several named for it: %s",
-				volumeID, strings.Join(found, ", "))
+				"volumeId", volumeID, "subnqn", found)
 		}
+		subnqn = found
 	}
 
 	// Disconnecting a subsystem that is not connected is an error in nvme-cli, so
@@ -628,6 +649,53 @@ func (h *NVMeOFHandler) cleanupNVMeSession(ctx context.Context, volumeID string)
 		return fmt.Errorf("failed to remove connector file: %w", err)
 	}
 	return nil
+}
+
+// connectorInfo returns the volume's connector: read from its connector file, or,
+// when there is none, recovered from the node's controller for the subsystem named
+// for the volume (staged by a driver version that kept connector files inside the
+// container, or whose file was lost) and written back so later operations find it.
+// It returns nil when there is neither.
+func (h *NVMeOFHandler) connectorInfo(volumeID string) (*nvmeConnectorInfo, error) {
+	info := h.loadConnector(volumeID)
+	if info != nil && info.DevicePath != "" {
+		return info, nil
+	}
+	var subnqn string
+	if info != nil {
+		subnqn = info.SubNQN
+	}
+	if subnqn == "" {
+		found, err := nvmeVolumeSubsystem(volumeID)
+		if err != nil || found == "" {
+			return nil, err
+		}
+		subnqn = found
+	}
+	device := nvmeDeviceBySubsysNQN(subnqn)
+	if device == "" {
+		return nil, fmt.Errorf("no namespace of NVMe-oF subsystem %s is attached", subnqn)
+	}
+	h.persistConnector(volumeID, &NVMeOFConfig{SubNQN: subnqn}, device)
+	h.log.Info("No connector file for volume, recovered it from the volume's NVMe-oF subsystem",
+		"volumeId", volumeID, "subnqn", subnqn, "device", device)
+	return &nvmeConnectorInfo{VolumeID: volumeID, SubNQN: subnqn, DevicePath: device}, nil
+}
+
+// nvmeVolumeSubsystem returns the NQN of the one subsystem named for volumeID that
+// the node has a controller for, or "" when there is none.
+func nvmeVolumeSubsystem(volumeID string) (string, error) {
+	found, err := nvmeVolumeSubsystems(volumeID)
+	if err != nil {
+		return "", err
+	}
+	switch len(found) {
+	case 0:
+		return "", nil
+	case 1:
+		return found[0], nil
+	}
+	return "", fmt.Errorf("the node is connected to several subsystems named for the volume: %s", strings.Join(found, ", "))
 }
 
 // nvmeVolumeSubsystems returns the NQNs of the subsystems named for volumeID that
@@ -726,8 +794,11 @@ func (h *NVMeOFHandler) Publish(ctx context.Context, req *PublishRequest) error 
 
 // publishBlockVolume bind-mounts the raw block device to the target path.
 func (h *NVMeOFHandler) publishBlockVolume(req *PublishRequest) error {
-	info := h.loadConnector(req.VolumeID)
-	if info == nil || info.DevicePath == "" {
+	info, err := h.connectorInfo(req.VolumeID)
+	if err != nil {
+		return fmt.Errorf("failed to find the device of NVMe-oF volume %s: %w", req.VolumeID, err)
+	}
+	if info == nil {
 		return fmt.Errorf("no NVMe-oF connector/device found for volume %s", req.VolumeID)
 	}
 
@@ -780,8 +851,11 @@ func (h *NVMeOFHandler) Unpublish(ctx context.Context, req *UnpublishRequest) er
 func (h *NVMeOFHandler) Expand(ctx context.Context, req *ExpandRequest) (*ExpandResult, error) {
 	h.log.V(LogLevelDebug).Info("NVMe-oF Expand", "volumeId", req.VolumeID, "volumePath", req.VolumePath)
 
-	info := h.loadConnector(req.VolumeID)
-	if info == nil || info.DevicePath == "" {
+	info, err := h.connectorInfo(req.VolumeID)
+	if err != nil {
+		return nil, fmt.Errorf("failed to find the device of NVMe-oF volume %s: %w", req.VolumeID, err)
+	}
+	if info == nil {
 		return nil, fmt.Errorf("no NVMe-oF device found for volume %s", req.VolumeID)
 	}
 
