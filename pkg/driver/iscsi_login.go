@@ -49,11 +49,8 @@ const (
 		"move it aside on the node once no iscsiadm is running"
 )
 
-// ensureISCSISession logs the node in to the volume's target, unless a session to
-// it is already up. csi-lib-iscsi would log in too, but within its fixed 3 seconds,
-// and a login it cuts short often completes in the background, while the next
-// attempt starts over and is cut short again. Logging in here, with time to
-// finish, leaves csi-lib-iscsi a session to find, so it only waits for the device.
+// ensureISCSISession logs the node in to the volume's target, giving the login
+// loginTimeout to finish, unless a session to it is already up.
 func (h *ISCSIHandler) ensureISCSISession(ctx context.Context, config *ISCSIConfig, loginTimeout time.Duration) error {
 	exists, err := iscsiSessionExists(ctx, config.TargetIQN)
 	if err != nil {

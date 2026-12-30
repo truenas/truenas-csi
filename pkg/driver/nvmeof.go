@@ -161,6 +161,9 @@ func (h *NVMeOFHandler) Stage(ctx context.Context, req *StageRequest) (*StageRes
 		return nil, err
 	}
 	h.log.V(LogLevelDebug).Info("NVMe-oF connected", "device", devicePath, "subnqn", config.SubNQN)
+	if err := checkDiskNotMounted(h.log, req.VolumeID, devicePath); err != nil {
+		return nil, err
+	}
 
 	h.persistConnector(req.VolumeID, config, devicePath)
 
