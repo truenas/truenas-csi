@@ -60,6 +60,7 @@ func TestLoadEnvConfig_APIUser(t *testing.T) {
 	t.Setenv("TRUENAS_URL", "wss://truenas.example")
 	t.Setenv("TRUENAS_API_KEY", "key")
 	t.Setenv("TRUENAS_DEFAULT_POOL", "tank")
+	t.Setenv(envAPIUser, "") // whatever the shell running the test has set
 
 	config := &driver.DriverConfig{}
 	if err := loadEnvConfig(config); err != nil || config.TrueNASUsername != "" {

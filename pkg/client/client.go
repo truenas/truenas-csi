@@ -634,6 +634,12 @@ func (c *Client) Connected() bool {
 	return c.conn != nil
 }
 
+// WaitConnected waits until the client is connected. It returns ErrClosed if the
+// client is closed first, and an error wrapping ErrNotConnected if ctx ends first.
+func (c *Client) WaitConnected(ctx context.Context) error {
+	return c.waitForConnection(ctx)
+}
+
 // Reconnects reports how many times the client has reconnected successfully. The
 // reconnect loop also runs when the very first dial fails, so a driver that started
 // while TrueNAS was unreachable counts that recovery too.
