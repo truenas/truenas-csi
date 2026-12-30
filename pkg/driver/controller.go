@@ -373,6 +373,11 @@ func (s *ControllerServer) CreateVolume(ctx context.Context, req *csi.CreateVolu
 	}
 
 	existingDataset, err := s.driver.Client().GetDataset(ctx, datasetPath)
+	if err == nil && existingDataset != nil && volumeDeleted(existingDataset) {
+		return nil, status.Errorf(codes.AlreadyExists,
+			"a volume named %s was deleted and is kept until the volumes cloned from it and its VolumeSnapshots are deleted; the name cannot be reused until then",
+			volumeID)
+	}
 	if err == nil && existingDataset != nil {
 		// Volume already exists - check if compatible (idempotency)
 		var existingCapacity int64
@@ -1583,12 +1588,20 @@ func (s *ControllerServer) DeleteVolume(ctx context.Context, req *csi.DeleteVolu
 	datasetPath := fmt.Sprintf("%s/%s", pool, name)
 
 	// Check if dataset exists - return success if already deleted (idempotent)
-	_, err = s.driver.Client().GetDataset(ctx, datasetPath)
+	existing, err := s.driver.Client().GetDataset(ctx, datasetPath)
 	if err != nil {
 		if client.IsNotFoundError(err) {
 			s.driver.Log().V(LogLevelDebug).Info("Volume already deleted", "volumeId", req.VolumeId)
 			return &csi.DeleteVolumeResponse{}, nil
 		}
+	}
+	// Deleted before and kept for what still needs it, with nothing left to tear
+	// down. Its dataset goes now if nothing needs it any more.
+	if err == nil && volumeDeleted(existing) {
+		s.cloneSnapshotMu.Lock()
+		s.reapDeletedVolume(ctx, datasetPath)
+		s.cloneSnapshotMu.Unlock()
+		return &csi.DeleteVolumeResponse{}, nil
 	}
 
 	// Get volume info for resource cleanup
@@ -1599,12 +1612,6 @@ func (s *ControllerServer) DeleteVolume(ctx context.Context, req *csi.DeleteVolu
 		protocol = volInfo.Protocol
 	}
 	defer func() { s.driver.metrics.RecordVolumeOperation(protocol, volumeOperationDelete, err) }()
-
-	// Before anything is torn down, so a refused delete leaves the volume whole.
-	// deleteVolumeDataset checks again, under the lock that keeps clones out.
-	if err = s.refuseIfCloned(ctx, req.VolumeId, datasetPath); err != nil {
-		return nil, err
-	}
 
 	// Clean up protocol-specific resources (iSCSI target/extent/auth or NFS share)
 	if volInfo != nil && volInfo.Protocol == ProtocolISCSI {
@@ -1654,7 +1661,7 @@ func (s *ControllerServer) DeleteVolume(ctx context.Context, req *csi.DeleteVolu
 	// Delete snapshot tasks
 	s.deleteSnapshotTaskForDataset(ctx, datasetPath)
 
-	if err = s.deleteVolumeDataset(ctx, req.VolumeId, datasetPath); err != nil {
+	if err = s.deleteOrKeepVolumeDataset(ctx, req.VolumeId, datasetPath); err != nil {
 		return nil, err
 	}
 
@@ -1872,6 +1879,10 @@ func (s *ControllerServer) ListVolumes(ctx context.Context, req *csi.ListVolumes
 		if strings.Count(dataset.Name, "/") != 1 {
 			continue
 		}
+		// Deleted, and kept only for its clones and VolumeSnapshots.
+		if volumeDeleted(&dataset) {
+			continue
+		}
 
 		// Determine capacity based on dataset type
 		var capacityBytes int64
@@ -2038,14 +2049,17 @@ func (s *ControllerServer) DeleteSnapshot(ctx context.Context, req *csi.DeleteSn
 	// A volume restored from the snapshot may still depend on it. The delete is
 	// deferred, so ZFS destroys the snapshot once that volume is gone.
 	err := s.driver.Client().DeleteSnapshot(ctx, req.SnapshotId)
-	if err != nil {
-		if client.IsNotFoundError(err) {
-			return &csi.DeleteSnapshotResponse{}, nil
-		}
+	if err != nil && !client.IsNotFoundError(err) {
 		// Reported rather than swallowed: the snapshot still exists, and the
 		// snapshotter retries a failed delete.
 		return nil, status.Errorf(codes.Internal, "failed to delete snapshot %s: %v", req.SnapshotId, err)
 	}
+
+	// The snapshot's volume may have been deleted and kept only for it.
+	dataset, _, _ := strings.Cut(req.SnapshotId, "@")
+	s.cloneSnapshotMu.Lock()
+	s.reapDeletedVolume(ctx, dataset)
+	s.cloneSnapshotMu.Unlock()
 
 	return &csi.DeleteSnapshotResponse{}, nil
 }
@@ -2273,6 +2287,9 @@ func (s *ControllerServer) ControllerGetVolume(ctx context.Context, req *csi.Con
 	dataset, err := s.driver.Client().GetDataset(ctx, volInfo.DatasetPath)
 	if err != nil {
 		return nil, status.Errorf(codes.Internal, "failed to get volume info: %v", err)
+	}
+	if volumeDeleted(dataset) {
+		return nil, status.Errorf(codes.NotFound, "volume %s was deleted", req.VolumeId)
 	}
 
 	abnormal := false

@@ -108,6 +108,29 @@ type Dataset struct {
 	ACLMode         any            `json:"aclmode"`       // Can be string or object in TrueNAS
 	ACLType         any            `json:"acltype"`       // Can be string or object in TrueNAS
 	ExtraProperties map[string]any `json:"extra_properties,omitempty"`
+	// Origin is the snapshot the dataset was cloned from, or "" when it is not a
+	// clone or the query did not ask for the origin property.
+	Origin string `json:"-"`
+	// UserProperties holds the dataset's own user properties ("module:name"),
+	// leaving out those it inherits.
+	UserProperties map[string]string `json:"-"`
+}
+
+// datasetUserPropertiesField is where a dataset query returns user properties, and
+// propertySourceLocal the source of a property set on the dataset itself.
+const (
+	datasetUserPropertiesField = "user_properties"
+	propertySourceLocal        = "LOCAL"
+)
+
+// datasetUserPropertyUpdate sets one user property in a pool.dataset.update.
+type datasetUserPropertyUpdate struct {
+	Updates []userPropertyValue `json:"user_properties_update"`
+}
+
+type userPropertyValue struct {
+	Key   string `json:"key"`
+	Value string `json:"value"`
 }
 
 // DatasetCreateOptions specifies options for creating a dataset.
@@ -522,11 +545,12 @@ func (c *Client) CreateDataset(ctx context.Context, options *DatasetCreateOption
 // GetDataset retrieves a dataset by its path.
 // Returns ErrNotFound if the dataset does not exist.
 func (c *Client) GetDataset(ctx context.Context, path string) (*Dataset, error) {
-	// Request extra properties to include capacity fields (refquota, volsize)
-	// An empty Properties list tells TrueNAS to not return extra properties
+	// Request extra properties to include capacity fields (refquota, volsize) and
+	// the origin of a clone. An empty Properties list tells TrueNAS to not return
+	// extra properties; user properties come either way.
 	options := &DatasetQueryOptions{
 		Extra: DatasetGetExtraOptions{
-			Properties: []string{"refquota", "volsize", "refreservation"},
+			Properties: []string{"refquota", "volsize", "refreservation", datasetOriginProperty},
 		},
 	}
 
@@ -643,8 +667,61 @@ func parseDatasetResponse(result map[string]any) *Dataset {
 	if acltype, ok := result["acltype"]; ok {
 		dataset.ACLType = acltype
 	}
+	dataset.Origin = getParsedString(result, datasetOriginProperty)
+	dataset.UserProperties = localUserProperties(result)
 
 	return dataset
+}
+
+// localUserProperties returns the user properties a dataset query result holds
+// that were set on the dataset itself. Both TrueNAS 25.10 and 27 return them
+// unless the query opts out.
+func localUserProperties(result map[string]any) map[string]string {
+	raw, _ := result[datasetUserPropertiesField].(map[string]any)
+	props := make(map[string]string, len(raw))
+	for key, v := range raw {
+		prop, _ := v.(map[string]any)
+		if source, _ := prop["source"].(string); source != propertySourceLocal {
+			continue
+		}
+		if value, ok := prop["rawvalue"].(string); ok {
+			props[key] = value
+		}
+	}
+	return props
+}
+
+// SetDatasetUserProperty sets the user property key ("module:name") on dataset.
+func (c *Client) SetDatasetUserProperty(ctx context.Context, dataset, key, value string) error {
+	update := datasetUserPropertyUpdate{Updates: []userPropertyValue{{Key: key, Value: value}}}
+	if err := c.Call(ctx, methodDatasetUpdate, []any{dataset, update}, nil); err != nil {
+		return fmt.Errorf("failed to set %s on dataset %s: %w", key, dataset, err)
+	}
+	return nil
+}
+
+// DatasetsWithUserProperty returns the datasets, in every pool, that have the user
+// property key set on themselves. The datasets are filtered here rather than by
+// the query, which keeps it to what every supported TrueNAS version can filter.
+func (c *Client) DatasetsWithUserProperty(ctx context.Context, key string) ([]Dataset, error) {
+	options := map[string]any{
+		"extra": map[string]any{
+			"flat":              true,
+			"retrieve_children": false,
+			"properties":        []string{"type", datasetOriginProperty},
+		},
+	}
+	var results []map[string]any
+	if err := c.Call(ctx, methodDatasetQuery, []any{[][]any{}, options}, &results); err != nil {
+		return nil, fmt.Errorf("failed to list datasets: %w", err)
+	}
+	var datasets []Dataset
+	for _, result := range results {
+		if ds := parseDatasetResponse(result); ds.UserProperties[key] != "" {
+			datasets = append(datasets, *ds)
+		}
+	}
+	return datasets, nil
 }
 
 // ListDatasets returns all datasets/volumes under a given pool.

@@ -3,72 +3,128 @@ package sanity
 import (
 	"context"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"testing"
 
 	"github.com/container-storage-interface/spec/lib/go/csi"
 	"google.golang.org/grpc"
-	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/credentials/insecure"
-	"google.golang.org/grpc/status"
 	"k8s.io/klog/v2/textlogger"
 
 	"github.com/truenas/truenas-csi/pkg/client"
 	"github.com/truenas/truenas-csi/pkg/driver"
 )
 
-// Deleting a volume that others were cloned or restored from must not take them
-// along. TrueNAS 26 and later destroy a dataset's clones with a recursive delete,
-// which DeleteVolume used, so deleting a PVC destroyed every PVC cloned or restored
-// from it. It is refused until they are gone. Controller calls only, so no root:
+// deletedVolumeProperty is the user property the driver marks the dataset of a
+// deleted volume with while it is kept.
+const deletedVolumeProperty = "truenas-csi:deleted"
+
+// Deleting a volume that others were cloned or restored from, or that has
+// VolumeSnapshots, succeeds, but keeps its dataset until the last of them goes.
+// TrueNAS 26 and later destroy a dataset's clones with a recursive delete, which
+// DeleteVolume used, so deleting a PVC destroyed every PVC cloned or restored from
+// it, and on every version it destroyed its VolumeSnapshots. The CSI spec asks for
+// a deleted volume's snapshots to stay listed and usable as sources. Controller
+// calls only, so no root:
 //
-//	env TRUENAS_URL=... bin/sanity.test -test.run 'ClonedFromIt' -test.v
-func TestDeleteVolumeKeepsVolumesClonedFromIt(t *testing.T) {
+//	env TRUENAS_URL=... bin/sanity.test -test.run 'KeptForItsClones' -test.v
+func TestDeletedVolumeIsKeptForItsClonesAndSnapshots(t *testing.T) {
 	cc, tc := startControllerTestDriver(t)
 	ctx := context.Background()
 
-	for _, protocol := range []string{driver.ProtocolNFS, driver.ProtocolISCSI} {
+	for i, protocol := range []string{driver.ProtocolNFS, driver.ProtocolISCSI} {
 		t.Run(protocol, func(t *testing.T) {
-			src := createTestVolume(t, cc, "sanity-cloned-src-"+protocol, protocol, nil)
-			clone := createTestVolume(t, cc, "sanity-cloned-clone-"+protocol, protocol, &csi.VolumeContentSource{
-				Type: &csi.VolumeContentSource_Volume{Volume: &csi.VolumeContentSource_VolumeSource{VolumeId: src}},
-			})
-			snap, err := cc.CreateSnapshot(ctx, &csi.CreateSnapshotRequest{SourceVolumeId: src, Name: "sanity-cloned-snap-" + protocol})
-			if err != nil {
-				t.Fatalf("CreateSnapshot: %v", err)
-			}
-			t.Cleanup(func() {
-				_, _ = cc.DeleteSnapshot(ctx, &csi.DeleteSnapshotRequest{SnapshotId: snap.Snapshot.SnapshotId})
-			})
-			restored := createTestVolume(t, cc, "sanity-cloned-restored-"+protocol, protocol, &csi.VolumeContentSource{
-				Type: &csi.VolumeContentSource_Snapshot{Snapshot: &csi.VolumeContentSource_SnapshotSource{SnapshotId: snap.Snapshot.SnapshotId}},
-			})
+			src := createTestVolume(t, cc, "sanity-kept-src-"+protocol, protocol, nil)
+			clone := createTestVolume(t, cc, "sanity-kept-clone-"+protocol, protocol, volumeSource(src))
+			// Named the way the external-snapshotter names a VolumeSnapshot's.
+			snap := createTestSnapshot(t, cc, src, fmt.Sprintf("snapshot-00000000-0000-4000-8000-%012d", i))
+			restored := createTestVolume(t, cc, "sanity-kept-restored-"+protocol, protocol, snapshotSource(snap))
 
-			_, err = cc.DeleteVolume(ctx, &csi.DeleteVolumeRequest{VolumeId: src})
-			if status.Code(err) != codes.FailedPrecondition {
-				t.Errorf("DeleteVolume of the source = %v, want FailedPrecondition", err)
-			}
-			for _, v := range []string{src, clone, restored} {
+			deleteTestVolumes(t, cc, src)
+			assertKept(t, tc, src)
+			for _, v := range []string{clone, restored} {
 				if _, err := tc.GetDataset(ctx, v); err != nil {
-					t.Errorf("%s is gone after DeleteVolume of the source: %v", v, err)
+					t.Errorf("%s is gone after its source was deleted: %v", v, err)
 				}
 			}
-			if t.Failed() {
-				return
+			list, err := cc.ListVolumes(ctx, &csi.ListVolumesRequest{})
+			if err != nil {
+				t.Fatalf("ListVolumes: %v", err)
 			}
-			t.Logf("refused: %v", err)
+			for _, e := range list.Entries {
+				if e.Volume.VolumeId == src {
+					t.Error("ListVolumes lists the deleted volume")
+				}
+			}
 
-			// Once they are gone, the source is deleted.
-			for _, v := range []string{restored, clone, src} {
-				if _, err := cc.DeleteVolume(ctx, &csi.DeleteVolumeRequest{VolumeId: v}); err != nil {
-					t.Fatalf("DeleteVolume(%s): %v", v, err)
-				}
+			// The VolumeSnapshot stays listed and usable as a source.
+			snaps, err := cc.ListSnapshots(ctx, &csi.ListSnapshotsRequest{SnapshotId: snap})
+			if err != nil || len(snaps.Entries) != 1 {
+				t.Errorf("ListSnapshots of the deleted volume's snapshot = %v, %v, want it listed", snaps, err)
 			}
+			restoredAfter := createTestVolume(t, cc, "sanity-kept-restored-after-"+protocol, protocol, snapshotSource(snap))
+
+			// The source goes when the last thing that needs it does.
+			deleteTestVolumes(t, cc, clone, restored)
+			assertKept(t, tc, src)
+			if _, err := cc.DeleteSnapshot(ctx, &csi.DeleteSnapshotRequest{SnapshotId: snap}); err != nil {
+				t.Fatalf("DeleteSnapshot: %v", err)
+			}
+			assertKept(t, tc, src)
+			deleteTestVolumes(t, cc, restoredAfter)
 			if _, err := tc.GetDataset(ctx, src); !errors.Is(err, client.ErrNotFound) {
-				t.Errorf("source after DeleteVolume: %v, want not found", err)
+				t.Errorf("source after the last volume that needed it was deleted: %v, want not found", err)
 			}
 		})
+	}
+}
+
+// assertKept fails the test unless the dataset of the deleted volume id is still
+// there, marked deleted. It reads the dataset with a plain API call, so the test
+// also builds against driver versions without deferred deletion.
+func assertKept(t *testing.T, tc *client.Client, id string) {
+	t.Helper()
+	var ds map[string]any
+	if err := tc.Call(context.Background(), "pool.dataset.get_instance", []any{id}, &ds); err != nil {
+		t.Fatalf("deleted volume %s is gone while still needed: %v", id, err)
+	}
+	props, _ := ds["user_properties"].(map[string]any)
+	if props[deletedVolumeProperty] == nil {
+		t.Fatalf("deleted volume %s is not marked deleted", id)
+	}
+}
+
+func volumeSource(id string) *csi.VolumeContentSource {
+	return &csi.VolumeContentSource{Type: &csi.VolumeContentSource_Volume{Volume: &csi.VolumeContentSource_VolumeSource{VolumeId: id}}}
+}
+
+func snapshotSource(id string) *csi.VolumeContentSource {
+	return &csi.VolumeContentSource{Type: &csi.VolumeContentSource_Snapshot{Snapshot: &csi.VolumeContentSource_SnapshotSource{SnapshotId: id}}}
+}
+
+// createTestSnapshot snapshots the volume src under name and returns the
+// snapshot's ID. It is deleted when the test ends.
+func createTestSnapshot(t *testing.T, cc csi.ControllerClient, src, name string) string {
+	t.Helper()
+	ctx := context.Background()
+	snap, err := cc.CreateSnapshot(ctx, &csi.CreateSnapshotRequest{SourceVolumeId: src, Name: name})
+	if err != nil {
+		t.Fatalf("CreateSnapshot(%s): %v", name, err)
+	}
+	id := snap.Snapshot.SnapshotId
+	t.Cleanup(func() { _, _ = cc.DeleteSnapshot(ctx, &csi.DeleteSnapshotRequest{SnapshotId: id}) })
+	return id
+}
+
+// deleteTestVolumes deletes each volume, failing the test on an error.
+func deleteTestVolumes(t *testing.T, cc csi.ControllerClient, ids ...string) {
+	t.Helper()
+	for _, id := range ids {
+		if _, err := cc.DeleteVolume(context.Background(), &csi.DeleteVolumeRequest{VolumeId: id}); err != nil {
+			t.Fatalf("DeleteVolume(%s): %v", id, err)
+		}
 	}
 }
 

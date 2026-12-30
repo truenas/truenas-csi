@@ -173,6 +173,10 @@ func (f *fakeTrueNAS) handle(method string, params []any) (any, *client.RPCError
 			return nil, &client.RPCError{Code: -32001, Message: "no such record"}
 		}
 		for k, v := range params[1].(map[string]any) {
+			if k == "user_properties_update" {
+				applyUserPropertyUpdates(record, v)
+				continue
+			}
 			record[k] = v
 		}
 		return record, nil
@@ -282,6 +286,28 @@ func (f *fakeTrueNAS) destroyDataset(id string, recursive bool) {
 		if snapshot["dataset"] == id || (pending && len(f.clonesOf(fmt.Sprint(snapshot["id"]))) == 0) {
 			f.remove("pool.snapshot", snapshot["id"])
 		}
+	}
+}
+
+// applyUserPropertyUpdates applies a pool.dataset.update's user_properties_update
+// to a dataset record, which then holds its user properties as TrueNAS returns
+// them: each set on the dataset itself.
+func applyUserPropertyUpdates(record map[string]any, updates any) {
+	props, _ := record["user_properties"].(map[string]any)
+	if props == nil {
+		props = map[string]any{}
+		record["user_properties"] = props
+	}
+	list, _ := updates.([]any)
+	for _, raw := range list {
+		update, _ := raw.(map[string]any)
+		key := fmt.Sprint(update["key"])
+		if update["remove"] == true {
+			delete(props, key)
+			continue
+		}
+		value := fmt.Sprint(update["value"])
+		props[key] = map[string]any{"value": value, "rawvalue": value, "parsed": value, "source": "LOCAL"}
 	}
 }
 
