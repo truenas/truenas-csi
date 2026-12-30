@@ -629,10 +629,15 @@ func (d *Driver) Run(ctx context.Context) error {
 	csi.RegisterControllerServer(d.server, d.controllerServer)
 	csi.RegisterNodeServer(d.server, d.nodeServer)
 
-	// Only the controller makes clone snapshots, so only it cleans up the ones
-	// earlier versions left. In the background, so volumes are served meanwhile.
+	// Only the controller makes clone snapshots and keeps deleted volumes, so only
+	// it cleans up the clone snapshots earlier versions left and the deleted
+	// volumes nothing needs any more. In the background, so volumes are served
+	// meanwhile.
 	if controller, ok := d.controllerServer.(*ControllerServer); ok {
-		go controller.sweepCloneSnapshots(ctx)
+		go func() {
+			controller.sweepCloneSnapshots(ctx)
+			controller.sweepDeletedVolumes(ctx)
+		}()
 	}
 
 	// Metrics are optional and must never keep the driver from serving volumes, so
