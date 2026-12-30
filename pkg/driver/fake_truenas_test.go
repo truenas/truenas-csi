@@ -36,6 +36,9 @@ type fakeTrueNAS struct {
 	// copies says how replication.run_onetime jobs go: at once (""), held running
 	// until finishCopies (fakeCopiesHeld), or failing (fakeCopiesFail).
 	copies string
+	// apiVersion is the API version the fake serves; client.MinAPIVersion when
+	// empty. Set it before connecting.
+	apiVersion string
 }
 
 // How the fake's one-time replications go, for fakeTrueNAS.copies.
@@ -94,7 +97,13 @@ func (f *fakeTrueNAS) controller() *ControllerServer {
 
 func (f *fakeTrueNAS) serve(w http.ResponseWriter, r *http.Request) {
 	if strings.HasSuffix(r.URL.Path, "/api/versions") {
-		_ = json.NewEncoder(w).Encode([]string{client.MinAPIVersion})
+		f.mu.Lock()
+		version := f.apiVersion
+		f.mu.Unlock()
+		if version == "" {
+			version = client.MinAPIVersion
+		}
+		_ = json.NewEncoder(w).Encode([]string{version})
 		return
 	}
 	conn, err := websocket.Accept(w, r, nil)
@@ -149,6 +158,11 @@ func (f *fakeTrueNAS) handle(method string, params []any) (any, *client.RPCError
 			}
 		}
 		if collection == "pool.dataset" {
+			// TrueNAS 27 has no encryption algorithm option, and rejects one.
+			enc, _ := record["encryption_options"].(map[string]any)
+			if _, ok := enc["algorithm"]; ok && strings.HasPrefix(f.apiVersion, "v27") {
+				return nil, &client.RPCError{Code: -32602, Message: "[EINVAL] data.FILESYSTEM.encryption_options.algorithm: Extra inputs are not permitted"}
+			}
 			record["id"] = record["name"]
 		} else {
 			record["id"] = f.nextID

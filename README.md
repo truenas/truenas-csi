@@ -288,8 +288,9 @@ NVMe-oF also uses the `volblocksize` parameter above. DH-CHAP authentication is 
 | Parameter | Description | Values |
 |-----------|-------------|--------|
 | `encryption` | Enable encryption | `true`, `false` |
-| `encryption.algorithm` | Encryption algorithm | `AES-256-GCM`, `AES-128-CCM` |
+| `encryption.algorithm` | Encryption algorithm (default `AES-256-GCM`). TrueNAS 27 and later always use `AES-256-GCM` and refuse others | `AES-256-GCM`, `AES-128-GCM`, `AES-192-GCM`, `AES-128-CCM`, `AES-192-CCM`, `AES-256-CCM` |
 | `encryption.passphrase` | Passphrase (min 8 chars) | string |
+| `encryption.pbkdf2iters` | PBKDF2 iterations for a passphrase; at least 100000, and 1300000 on TrueNAS 27 and later | number |
 | `encryption.key` | Hex-encoded key (64 chars) | string |
 | `encryption.generateKey` | Auto-generate key | `true`, `false` |
 
