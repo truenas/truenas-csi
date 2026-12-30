@@ -20,6 +20,8 @@ import (
 	"github.com/go-logr/logr"
 	"github.com/truenas/truenas-csi/pkg/client"
 	"google.golang.org/grpc"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
 	"k8s.io/mount-utils"
 )
 
@@ -61,6 +63,15 @@ const (
 
 	// Timeouts
 	GracefulShutdownTimeout = 30 * time.Second
+
+	// applianceCheckTimeout bounds the checks the controller makes of the appliance
+	// once connected.
+	applianceCheckTimeout = 30 * time.Second
+
+	// controllerMethodPrefix starts the full gRPC name of every Controller call;
+	// ControllerGetCapabilities is the one that needs no TrueNAS.
+	controllerMethodPrefix          = "/csi.v1.Controller/"
+	controllerGetCapabilitiesMethod = controllerMethodPrefix + "ControllerGetCapabilities"
 
 	// Logging verbosity levels (for klog.V())
 	// V(0) - Always logged (critical errors, startup/shutdown)
@@ -228,22 +239,23 @@ type Driver struct {
 	log    logr.Logger
 	client *client.Client
 
-	defaultPool   string
-	nfsServer     string
-	iscsiPortal   string
-	iscsiPortalID int
-	iscsiIQNBase  string
-	// iscsiBasename is the appliance's iSCSI global basename, read from TrueNAS
-	// and cached. TrueNAS advertises every target as <basename>:<target-name>, so
-	// this is authoritative over iscsiIQNBase (which is only a fallback). Empty
-	// until resolved (see resolveISCSIBasename).
-	iscsiBasename string
+	defaultPool  string
+	nfsServer    string
+	iscsiPortal  string
+	iscsiIQNBase string
 
-	// NVMe-oF portal (host:port for the NVMe/TCP listener) and the resolved
-	// shared port ID. nvmeBaseNQN is TrueNAS's global base NQN (informational).
+	// NVMe-oF portal (host:port for the NVMe/TCP listener).
 	nvmeofPortal string
-	nvmeofPortID int
-	nvmeBaseNQN  string
+
+	// applianceMu guards the appliance settings resolved from TrueNAS on first use,
+	// which concurrent calls may race to resolve: the iSCSI portal ID, the shared
+	// NVMe-oF port ID (which resolving may create), and the iSCSI global basename.
+	// TrueNAS advertises every target as <basename>:<target-name>, so the basename
+	// is authoritative over iscsiIQNBase (which is only a fallback).
+	applianceMu   sync.Mutex
+	iscsiPortalID int
+	nvmeofPortID  int
+	iscsiBasename string
 
 	identityServer   csi.IdentityServer
 	controllerServer csi.ControllerServer
@@ -379,115 +391,6 @@ func NewDriver(config *DriverConfig) (*Driver, error) {
 		}
 	}
 
-	ctx := context.Background()
-
-	// Built before the client so API calls are observed from the first one.
-	metrics := NewMetrics()
-
-	tlsConfig, err := client.NewTLSConfig(config.TrueNASInsecure, config.TrueNASCABundle)
-	if err != nil {
-		return nil, fmt.Errorf("invalid TrueNAS CA bundle: %w", err)
-	}
-	switch {
-	case config.TrueNASInsecure && config.TrueNASCABundle != "":
-		log.Info("TLS verification is disabled, so the CA bundle is not used", "caBundle", config.TrueNASCABundle)
-	case config.TrueNASCABundle != "":
-		log.V(LogLevelInfo).Info("Trusting the CA certificates in the CA bundle for TrueNAS", "caBundle", config.TrueNASCABundle)
-	}
-
-	cfg := client.Config{
-		URL:          config.TrueNASURL,
-		APIKey:       config.TrueNASAPIKey,
-		Username:     config.TrueNASUsername,
-		TLSConfig:    tlsConfig,
-		Logger:       config.Logger,
-		CallObserver: metrics.RecordAPICall,
-	}
-
-	truenasClient := client.New(cfg)
-	if err := truenasClient.Connect(ctx); err != nil {
-		if errors.Is(err, client.ErrCertificateVerification) {
-			return nil, fmt.Errorf("failed to connect to TrueNAS: %w\n\n%s", err, certificateVerificationHint)
-		}
-		if errors.Is(err, client.ErrUsernameRequired) {
-			return nil, fmt.Errorf("failed to connect to TrueNAS: %w\n\n%s", err, usernameRequiredHint)
-		}
-		return nil, fmt.Errorf("failed to connect to TrueNAS: %w", err)
-	}
-
-	// Test connection
-	if err := truenasClient.Ping(ctx); err != nil {
-		truenasClient.Close()
-		return nil, fmt.Errorf("failed to ping TrueNAS: %w", err)
-	}
-
-	// Validate that the default pool exists
-	log.V(LogLevelInfo).Info("Validating pool exists in TrueNAS", "pool", config.DefaultPool)
-	pool, err := truenasClient.GetPool(ctx, config.DefaultPool)
-	if err != nil {
-		return nil, fmt.Errorf("failed to validate pool '%s': %w\n\nPlease create the pool in TrueNAS UI (Storage → Create Pool) before using the CSI driver", config.DefaultPool, err)
-	}
-	log.V(LogLevelInfo).Info("Pool validated successfully", "pool", config.DefaultPool, "guid", pool.GUID)
-
-	// Resolve iSCSI portal ID from TrueNAS (if iSCSI portal is configured)
-	var iscsiPortalID int
-	if config.ISCSIPortal != "" {
-		portalHost, _, err := net.SplitHostPort(config.ISCSIPortal)
-		if err != nil {
-			// No port specified, use the whole string as the host
-			portalHost = config.ISCSIPortal
-		}
-		portal, err := truenasClient.GetISCSIPortalByAddress(ctx, portalAddresses(ctx, portalHost)...)
-		if err != nil {
-			log.V(LogLevelInfo).Info("Failed to resolve iSCSI portal ID, will retry on first use", "portal", config.ISCSIPortal, "error", err)
-		} else if portal != nil {
-			iscsiPortalID = portal.ID
-			log.V(LogLevelInfo).Info("Resolved iSCSI portal ID", "portal", config.ISCSIPortal, "portalID", iscsiPortalID)
-		} else {
-			log.V(LogLevelInfo).Info("No iSCSI portal found matching address, will retry on first use", "address", portalHost)
-		}
-	}
-
-	// Resolve-or-create the shared NVMe-oF TCP port and cache the global base NQN.
-	// Done once at startup (like the iSCSI portal) to avoid a create race between
-	// concurrent CreateVolume calls. Failures are non-fatal: the port is resolved
-	// lazily on first use (NVMeOFPortID) if NVMe-oF volumes are requested.
-	var nvmeofPortID int
-	if config.NVMeOFPortal != "" {
-		portalHost, portalPort := splitNVMeOFPortal(config.NVMeOFPortal)
-		if port, err := resolveOrCreateNVMePort(ctx, truenasClient, portalHost, portalPort); err != nil {
-			log.V(LogLevelInfo).Info("Failed to resolve/create NVMe-oF port, will retry on first use", "portal", config.NVMeOFPortal, "error", err)
-		} else {
-			nvmeofPortID = port.ID
-			log.V(LogLevelInfo).Info("Resolved NVMe-oF port ID", "portal", config.NVMeOFPortal, "portID", nvmeofPortID)
-		}
-	}
-
-	var nvmeBaseNQN string
-	if gc, err := truenasClient.GetNVMeGlobalConfig(ctx); err != nil {
-		log.V(LogLevelInfo).Info("Failed to read nvmet global config", "error", err)
-	} else {
-		nvmeBaseNQN = gc.BaseNQN
-		log.V(LogLevelInfo).Info("Read nvmet base NQN", "baseNQN", nvmeBaseNQN)
-	}
-
-	// Read the appliance's iSCSI global basename. TrueNAS advertises every target
-	// as <basename>:<target-name>, so this value — not the configured IQN base —
-	// is what the node must log in against. Failures are non-fatal: it is resolved
-	// lazily on first use (resolveISCSIBasename).
-	var iscsiBasename string
-	if gc, err := truenasClient.GetISCSIGlobalConfig(ctx); err != nil {
-		log.V(LogLevelInfo).Info("Failed to read iSCSI global config, will retry on first use", "configuredBase", config.ISCSIIQNBase, "error", err)
-	} else if gc.Basename != "" {
-		iscsiBasename = gc.Basename
-		if config.ISCSIIQNBase != "" && config.ISCSIIQNBase != gc.Basename {
-			log.Info("Configured iSCSI IQN base differs from the TrueNAS appliance basename; the appliance value will be used",
-				"configured", config.ISCSIIQNBase, "appliance", gc.Basename)
-		} else {
-			log.V(LogLevelInfo).Info("Read iSCSI global basename", "basename", gc.Basename)
-		}
-	}
-
 	// Default to "all" mode if not specified
 	mode := config.Mode
 	if mode == "" {
@@ -497,27 +400,28 @@ func NewDriver(config *DriverConfig) (*Driver, error) {
 	log.V(LogLevelInfo).Info("Initializing driver", "mode", mode)
 
 	d := &Driver{
-		name:          config.DriverName,
-		version:       config.DriverVersion,
-		nodeID:        config.NodeID,
-		endpoint:      config.Endpoint,
-		log:           log,
-		client:        truenasClient,
-		defaultPool:   config.DefaultPool,
-		nfsServer:     config.NFSServer,
-		iscsiPortal:   config.ISCSIPortal,
-		iscsiPortalID: iscsiPortalID,
-		iscsiIQNBase:  config.ISCSIIQNBase,
-		iscsiBasename: iscsiBasename,
-		nvmeofPortal:  config.NVMeOFPortal,
-		nvmeofPortID:  nvmeofPortID,
-		nvmeBaseNQN:   nvmeBaseNQN,
-		metrics:       metrics,
-		metricsAddr:   config.MetricsAddr,
+		name:         config.DriverName,
+		version:      config.DriverVersion,
+		nodeID:       config.NodeID,
+		endpoint:     config.Endpoint,
+		log:          log,
+		defaultPool:  config.DefaultPool,
+		nfsServer:    config.NFSServer,
+		iscsiPortal:  config.ISCSIPortal,
+		iscsiIQNBase: config.ISCSIIQNBase,
+		nvmeofPortal: config.NVMeOFPortal,
+		metrics:      NewMetrics(),
+		metricsAddr:  config.MetricsAddr,
 	}
 
-	if err := d.metrics.RegisterConnectionState(truenasClient.Connected, truenasClient.Reconnects); err != nil {
-		log.Error(err, "TrueNAS connection metrics are unavailable")
+	// Node plugins never call the TrueNAS API: staging, publishing and undoing them
+	// work on the node alone. Without a connection of their own they start and serve
+	// whether or not TrueNAS is reachable, which a node needs during an outage to
+	// unstage the volumes of pods that are gone.
+	if mode == DriverModeController || mode == DriverModeAll {
+		if err := d.connect(config); err != nil {
+			return nil, err
+		}
 	}
 
 	d.initializeCapabilities()
@@ -540,7 +444,9 @@ func NewDriver(config *DriverConfig) (*Driver, error) {
 			Mounter: mounter,
 		})
 		if err != nil {
-			truenasClient.Close()
+			if d.client != nil {
+				d.client.Close()
+			}
 			return nil, fmt.Errorf("failed to create node server: %w", err)
 		}
 		d.nodeServer = nodeServer
@@ -548,6 +454,129 @@ func NewDriver(config *DriverConfig) (*Driver, error) {
 	}
 
 	return d, nil
+}
+
+var (
+	// initialConnectWait bounds the controller's first attempt to connect to
+	// TrueNAS before it starts serving; overridable in tests.
+	initialConnectWait = 10 * time.Second
+
+	// disconnectedCallWait is how long a controller call that needs TrueNAS waits
+	// for a lost connection to come back before failing as Unavailable;
+	// overridable in tests.
+	disconnectedCallWait = 5 * time.Second
+)
+
+// connect creates the TrueNAS client and makes a first attempt to connect, bounded
+// by initialConnectWait. Errors that no retry fixes (a certificate that fails
+// verification, a refused API key, a missing username, an API this driver does
+// not know, a missing default pool) stop the driver with a hint. An unreachable
+// TrueNAS does not: the driver starts and serves, calls that need TrueNAS fail
+// with Unavailable, and the client keeps connecting in the background.
+func (d *Driver) connect(config *DriverConfig) error {
+	tlsConfig, err := client.NewTLSConfig(config.TrueNASInsecure, config.TrueNASCABundle)
+	if err != nil {
+		return fmt.Errorf("invalid TrueNAS CA bundle: %w", err)
+	}
+	switch {
+	case config.TrueNASInsecure && config.TrueNASCABundle != "":
+		d.log.Info("TLS verification is disabled, so the CA bundle is not used", "caBundle", config.TrueNASCABundle)
+	case config.TrueNASCABundle != "":
+		d.log.V(LogLevelInfo).Info("Trusting the CA certificates in the CA bundle for TrueNAS", "caBundle", config.TrueNASCABundle)
+	}
+
+	d.client = client.New(client.Config{
+		URL:          config.TrueNASURL,
+		APIKey:       config.TrueNASAPIKey,
+		Username:     config.TrueNASUsername,
+		TLSConfig:    tlsConfig,
+		Logger:       config.Logger,
+		CallObserver: d.metrics.RecordAPICall,
+	})
+	if err := d.metrics.RegisterConnectionState(d.client.Connected, d.client.Reconnects); err != nil {
+		d.log.Error(err, "TrueNAS connection metrics are unavailable")
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), initialConnectWait)
+	defer cancel()
+	err = d.client.Connect(ctx)
+	switch {
+	case err == nil:
+		checkCtx, checkCancel := context.WithTimeout(context.Background(), applianceCheckTimeout)
+		defer checkCancel()
+		if err := d.checkAppliance(checkCtx); err != nil {
+			if d.client.Connected() {
+				d.client.Close()
+				return err
+			}
+			d.log.Info("Lost the connection to TrueNAS while checking it; checking again once reconnected", "error", err)
+			go d.checkApplianceWhenConnected()
+		}
+		return nil
+	case errors.Is(err, client.ErrNotConnected):
+		d.log.Info("TrueNAS is not reachable yet; serving CSI calls and connecting in the background",
+			"url", config.TrueNASURL, "waited", initialConnectWait.String())
+		go d.checkApplianceWhenConnected()
+		return nil
+	}
+
+	d.client.Close()
+	switch {
+	case errors.Is(err, client.ErrCertificateVerification):
+		return fmt.Errorf("failed to connect to TrueNAS: %w\n\n%s", err, certificateVerificationHint)
+	case errors.Is(err, client.ErrUsernameRequired):
+		return fmt.Errorf("failed to connect to TrueNAS: %w\n\n%s", err, usernameRequiredHint)
+	default:
+		return fmt.Errorf("failed to connect to TrueNAS: %w", err)
+	}
+}
+
+// checkAppliance checks that the default pool exists, and resolves and caches the
+// appliance settings volume creation needs. A missing pool is an error; the
+// settings are resolved again on first use if they fail here.
+func (d *Driver) checkAppliance(ctx context.Context) error {
+	d.log.V(LogLevelInfo).Info("Validating pool exists in TrueNAS", "pool", d.defaultPool)
+	pool, err := d.client.GetPool(ctx, d.defaultPool)
+	if err != nil {
+		return fmt.Errorf("failed to validate pool '%s': %w\n\nPlease create the pool in TrueNAS UI (Storage → Create Pool) before using the CSI driver", d.defaultPool, err)
+	}
+	d.log.V(LogLevelInfo).Info("Pool validated successfully", "pool", d.defaultPool, "guid", pool.GUID)
+
+	// Resolved now rather than by the first volume to need them, so concurrent
+	// first creates do not each wait on TrueNAS for them.
+	if d.iscsiPortal != "" {
+		if _, err := d.ISCSIPortalID(ctx); err != nil {
+			d.log.V(LogLevelInfo).Info("Failed to resolve iSCSI portal ID, will retry on first use", "portal", d.iscsiPortal, "error", err)
+		}
+	}
+	if d.nvmeofPortal != "" {
+		if _, err := d.NVMeOFPortID(ctx); err != nil {
+			d.log.V(LogLevelInfo).Info("Failed to resolve/create NVMe-oF port, will retry on first use", "portal", d.nvmeofPortal, "error", err)
+		}
+	}
+	if gc, err := d.client.GetNVMeGlobalConfig(ctx); err != nil {
+		d.log.V(LogLevelInfo).Info("Failed to read nvmet global config", "error", err)
+	} else {
+		d.log.V(LogLevelInfo).Info("Read nvmet base NQN", "baseNQN", gc.BaseNQN)
+	}
+	if basename := d.resolveISCSIBasename(ctx); basename != "" {
+		d.log.V(LogLevelInfo).Info("Read iSCSI global basename", "basename", basename)
+	}
+	return nil
+}
+
+// checkApplianceWhenConnected runs checkAppliance once the client connects, for a
+// controller that started while TrueNAS was unreachable. A missing pool can no
+// longer stop the driver by then, so it is logged.
+func (d *Driver) checkApplianceWhenConnected() {
+	if err := d.client.WaitConnected(context.Background()); err != nil {
+		return // the driver stopped
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), applianceCheckTimeout)
+	defer cancel()
+	if err := d.checkAppliance(ctx); err != nil {
+		d.log.Error(err, "TrueNAS check failed after connecting")
+	}
 }
 
 // Run starts the CSI driver gRPC server on the configured endpoint.
@@ -648,22 +677,26 @@ func (d *Driver) Run(ctx context.Context) error {
 func (d *Driver) Stop() {
 	d.log.V(LogLevelInfo).Info("Stopping CSI driver server")
 
-	// Graceful stop with timeout
-	done := make(chan struct{})
-	go func() {
-		d.server.GracefulStop()
-		close(done)
-	}()
+	// Graceful stop with timeout; there is no server if Run never started one.
+	if d.server != nil {
+		done := make(chan struct{})
+		go func() {
+			d.server.GracefulStop()
+			close(done)
+		}()
 
-	select {
-	case <-done:
-		d.log.V(LogLevelInfo).Info("gRPC server stopped gracefully")
-	case <-time.After(GracefulShutdownTimeout):
-		d.log.V(LogLevelInfo).Info("Graceful shutdown timeout, forcing stop")
-		d.server.Stop()
+		select {
+		case <-done:
+			d.log.V(LogLevelInfo).Info("gRPC server stopped gracefully")
+		case <-time.After(GracefulShutdownTimeout):
+			d.log.V(LogLevelInfo).Info("Graceful shutdown timeout, forcing stop")
+			d.server.Stop()
+		}
 	}
 
-	d.client.Close()
+	if d.client != nil {
+		d.client.Close()
+	}
 	d.log.Info("TrueNAS CSI driver stopped")
 }
 
@@ -675,6 +708,36 @@ func generateRequestID() string {
 	return fmt.Sprintf("%d", requestCounter.Add(1))
 }
 
+// trueNASReachable gives a controller call that needs TrueNAS a short wait for a
+// lost connection to come back, then fails it as Unavailable. Left to itself the
+// call would wait out the caller's deadline holding one of the client's call
+// slots, and the sidecar would see its own timeout instead of a reason; the CSI
+// sidecars retry an Unavailable call with backoff.
+func (d *Driver) trueNASReachable(ctx context.Context, method string) error {
+	if d.client == nil || !strings.HasPrefix(method, controllerMethodPrefix) ||
+		method == controllerGetCapabilitiesMethod || d.client.Connected() {
+		return nil
+	}
+	ctx, cancel := context.WithTimeout(ctx, disconnectedCallWait)
+	defer cancel()
+	if err := d.client.WaitConnected(ctx); err != nil {
+		return status.Error(codes.Unavailable, "TrueNAS is not reachable; the call can be retried once it is")
+	}
+	return nil
+}
+
+// unavailableWhileDisconnected reports a controller call that failed while the
+// client is not connected to TrueNAS as Unavailable rather than Internal: TrueNAS
+// being unreachable is the likely cause, and the call is worth retrying once it is
+// back.
+func (d *Driver) unavailableWhileDisconnected(method string, err error) error {
+	if err == nil || d.client == nil || !strings.HasPrefix(method, controllerMethodPrefix) ||
+		status.Code(err) != codes.Internal || d.client.Connected() {
+		return err
+	}
+	return status.Error(codes.Unavailable, status.Convert(err).Message())
+}
+
 func (d *Driver) unaryInterceptor(ctx context.Context, req any, info *grpc.UnaryServerInfo, handler grpc.UnaryHandler) (any, error) {
 	// Generate request ID for log correlation
 	requestID := generateRequestID()
@@ -684,7 +747,12 @@ func (d *Driver) unaryInterceptor(ctx context.Context, req any, info *grpc.Unary
 	d.log.V(LogLevelDebug).Info("GRPC call started", "method", info.FullMethod, "requestId", requestID)
 	d.log.V(LogLevelTrace).Info("GRPC request", "method", info.FullMethod, "requestId", requestID, "request", sanitizeRequest(req))
 
-	resp, err := handler(ctx, req)
+	var resp any
+	err := d.trueNASReachable(ctx, info.FullMethod)
+	if err == nil {
+		resp, err = handler(ctx, req)
+		err = d.unavailableWhileDisconnected(info.FullMethod, err)
+	}
 
 	duration := time.Since(startTime)
 	d.metrics.RecordGRPCCall(info.FullMethod, err, duration)
@@ -912,6 +980,8 @@ func (d *Driver) ISCSIPortal() string {
 // ISCSIPortalID returns the resolved TrueNAS portal ID for iSCSI target creation.
 // If the portal ID was not resolved at startup, it attempts lazy resolution.
 func (d *Driver) ISCSIPortalID(ctx context.Context) (int, error) {
+	d.applianceMu.Lock()
+	defer d.applianceMu.Unlock()
 	if d.iscsiPortalID > 0 {
 		return d.iscsiPortalID, nil
 	}
@@ -959,6 +1029,8 @@ func (d *Driver) NVMeOFPortSvcID() int {
 // NVMeOFPortID returns the resolved TrueNAS nvmet port ID for the shared NVMe/TCP
 // listener. If it was not resolved at startup, it resolves-or-creates it lazily.
 func (d *Driver) NVMeOFPortID(ctx context.Context) (int, error) {
+	d.applianceMu.Lock()
+	defer d.applianceMu.Unlock()
 	if d.nvmeofPortID > 0 {
 		return d.nvmeofPortID, nil
 	}
@@ -1027,6 +1099,8 @@ func (d *Driver) DefaultPool() string {
 // been resolved (the startup read failed and this retry also failed), signalling
 // callers to fall back to the configured IQN base.
 func (d *Driver) resolveISCSIBasename(ctx context.Context) string {
+	d.applianceMu.Lock()
+	defer d.applianceMu.Unlock()
 	if d.iscsiBasename != "" {
 		return d.iscsiBasename
 	}

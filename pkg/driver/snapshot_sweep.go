@@ -15,8 +15,9 @@ import (
 // straight away, and ZFS destroys it when the clone goes.
 const cloneSnapshotPrefix = "csi-clone-"
 
-// cloneSnapshotSweepTimeout bounds the startup sweep of leftover clone snapshots.
-const cloneSnapshotSweepTimeout = 5 * time.Minute
+// cloneSnapshotSweepTimeout bounds the startup sweep of leftover clone snapshots,
+// once TrueNAS is reachable; overridable in tests.
+var cloneSnapshotSweepTimeout = 5 * time.Minute
 
 // cloneFromVolume clones the dataset source into destination, through a snapshot
 // of source that goes away with the clone.
@@ -53,6 +54,11 @@ func (s *ControllerServer) cloneFromVolume(ctx context.Context, volumeID, source
 // holding on to space there. Each is destroyed now if its clone is gone, or when
 // the clone goes.
 func (s *ControllerServer) sweepCloneSnapshots(ctx context.Context) {
+	// A controller that started while TrueNAS was unreachable sweeps once it is
+	// back, rather than giving up while it is still down.
+	if err := s.driver.Client().WaitConnected(ctx); err != nil {
+		return
+	}
 	ctx, cancel := context.WithTimeout(ctx, cloneSnapshotSweepTimeout)
 	defer cancel()
 
