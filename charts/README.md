@@ -18,6 +18,10 @@ helm install truenas-csi truenas-csi/truenas-csi \
   --set truenas.insecureSkipTLS=true
 ```
 
+The chart is also published as an OCI artifact, for Flux, Argo CD and other tools
+that take OCI sources: skip `helm repo add` and install
+`oci://ghcr.io/truenas/charts/truenas-csi` instead of `truenas-csi/truenas-csi`.
+
 `insecureSkipTLS=true` is needed while TrueNAS still uses the self-signed
 certificate it ships with. Leaving it false against a self-signed certificate
 leaves the pods un-Ready without an obvious error.
@@ -58,3 +62,8 @@ make chart-package     # lints, verifies against the manifest, packages, reindex
 
 Then commit `charts/index.yaml` and the new `.tgz`. `make bump-version` keeps the
 chart version and appVersion in step with the driver release.
+
+Pushing the release tag also publishes the committed `.tgz` to
+`oci://ghcr.io/truenas/charts/truenas-csi` (the Release Helm chart to GHCR
+workflow), so commit it before tagging. To publish a version released earlier, run
+that workflow by hand with the version.

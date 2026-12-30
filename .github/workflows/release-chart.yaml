@@ -1,0 +1,35 @@
+name: Release Helm chart to GHCR
+
+# Publishes the packaged chart committed under charts/ as an OCI artifact,
+# oci://ghcr.io/<owner>/charts/truenas-csi, byte for byte the .tgz the Helm
+# repository in charts/ serves. A release tag publishes its version; run it by hand
+# to publish a version released earlier.
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      version:
+        description: Chart version to publish from charts/, e.g. 1.4.0
+        required: true
+
+jobs:
+  push-chart:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up Helm
+        uses: azure/setup-helm@v4
+
+      - name: Push the chart
+        env:
+          VERSION: ${{ inputs.version || github.ref_name }}
+          REGISTRY_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: hack/push-chart.sh
