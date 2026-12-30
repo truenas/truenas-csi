@@ -197,10 +197,11 @@ type iscsiTestVolume struct {
 }
 
 // stageISCSIVolume creates an iSCSI volume, publishes it to this node and stages it
-// at stagingPath. Whatever the test leaves behind is cleaned up when it ends, by
-// hand where the driver does not, so a failure leaves no mount, no session to block
-// DeleteVolume, and no volume.
-func stageISCSIVolume(t *testing.T, cc csi.ControllerClient, nc csi.NodeClient, name, stagingPath string, capability *csi.VolumeCapability) *iscsiTestVolume {
+// at stagingPath, after applying each of adjust to the published volume. Whatever
+// the test leaves behind is cleaned up when it ends, by hand where the driver does
+// not, so a failure leaves no mount, no session to block DeleteVolume, and no
+// volume.
+func stageISCSIVolume(t *testing.T, cc csi.ControllerClient, nc csi.NodeClient, name, stagingPath string, capability *csi.VolumeCapability, adjust ...func(*iscsiTestVolume)) *iscsiTestVolume {
 	t.Helper()
 	tctx := context.Background()
 
@@ -235,6 +236,9 @@ func stageISCSIVolume(t *testing.T, cc csi.ControllerClient, nc csi.NodeClient, 
 	})
 	v.publishContext = cp.PublishContext
 	v.iqn = cp.PublishContext[driver.PublishContextTargetIQN]
+	for _, a := range adjust {
+		a(v)
+	}
 
 	if _, err := nc.NodeStageVolume(tctx, &csi.NodeStageVolumeRequest{
 		VolumeId: v.id, StagingTargetPath: stagingPath, VolumeCapability: capability,
@@ -250,6 +254,8 @@ func stageISCSIVolume(t *testing.T, cc csi.ControllerClient, nc csi.NodeClient, 
 				t.Errorf("logging out of %s by hand: %v: %s", v.iqn, err, out)
 			}
 		}
+		// A failed unstage leaves the node record as well.
+		_ = exec.Command("iscsiadm", "-m", "node", "-T", v.iqn, "-o", "delete").Run()
 	})
 
 	if !loggedInTo(v.iqn) {

@@ -623,13 +623,10 @@ func (h *ISCSIHandler) recoverConnector(volumeID string) (*iscsilib.Connector, e
 var logoutISCSITarget = func(targetIQN string, portals []string) error {
 	ctx := context.Background()
 	for _, portal := range portals {
-		// Node records are keyed by portal address; matching without the port
-		// covers records written for a non-default port.
-		host := portal
-		if h, _, err := net.SplitHostPort(portal); err == nil {
-			host = h
-		}
-		_, err := runISCSIAdm(ctx, iscsiadmTimeout, "-m", "node", "-T", targetIQN, "-p", host, "-u")
+		// The portal as the login gave it, port included: iscsiadm reads a portal
+		// without one as port 3260, not as any port, so it would find no session on
+		// another port, and the node record could not be deleted.
+		_, err := runISCSIAdm(ctx, iscsiadmTimeout, "-m", "node", "-T", targetIQN, "-p", iscsiPortalWithPort(portal), "-u")
 		if err != nil && !isNoISCSIObjectsFound(err) {
 			return fmt.Errorf("logout from portal %s failed: %w", portal, iscsiadmError(err))
 		}
