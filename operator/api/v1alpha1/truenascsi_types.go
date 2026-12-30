@@ -36,13 +36,13 @@ type TrueNASCSISpec struct {
 	// +operator-sdk:csv:customresourcedefinitions:type=spec,displayName="NFS Server",xDescriptors="urn:alm:descriptor:com.tectonic.ui:text"
 	NFSServer string `json:"nfsServer,omitempty"`
 
-	// ISCSIPortal is the iSCSI portal address in the format "ip:port" (e.g., "192.168.1.100:3260")
+	// ISCSIPortal is the iSCSI portal address in the format "ip:port" (e.g., "192.168.1.100:3260", or "[fd00::10]:3260" for IPv6)
 	// Required if using iSCSI storage classes
 	// +optional
 	// +operator-sdk:csv:customresourcedefinitions:type=spec,displayName="iSCSI Portal",xDescriptors="urn:alm:descriptor:com.tectonic.ui:text"
 	ISCSIPortal string `json:"iscsiPortal,omitempty"`
 
-	// NVMeOFPortal is the NVMe-oF/TCP portal address in the format "ip:port" (e.g., "192.168.1.100:4420")
+	// NVMeOFPortal is the NVMe-oF/TCP portal address in the format "ip:port" (e.g., "192.168.1.100:4420", or "[fd00::10]:4420" for IPv6)
 	// Optional; auto-derived from the TrueNAS URL host (port 4420) if omitted
 	// +optional
 	// +operator-sdk:csv:customresourcedefinitions:type=spec,displayName="NVMe-oF Portal",xDescriptors="urn:alm:descriptor:com.tectonic.ui:text"

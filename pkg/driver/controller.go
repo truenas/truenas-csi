@@ -89,9 +89,6 @@ const (
 	paramISCSIChapPeerSecret = "iscsi.chapPeerSecret"
 	paramISCSIInitiators     = "iscsi.initiators"
 
-	// csi-lib-iscsi's name for CHAP, in Connector.AuthType and Secrets.SecretsType
-	iscsiAuthTypeCHAP = "chap"
-
 	// NVMe-oF parameters. DH-CHAP credentials are plaintext StorageClass params
 	// (like iSCSI CHAP) and flow to the node via the volume context.
 	paramNVMeOFHostNQN       = "nvmeof.hostNQN"
@@ -1057,7 +1054,7 @@ func (s *ControllerServer) ensureISCSIChain(ctx context.Context, volumeID, datas
 			return nil, fmt.Errorf("failed to create iSCSI extent: %w", err)
 		}
 
-		_, err = s.driver.Client().CreateISCSITargetExtent(ctx, target.ID, extent.ID, 0)
+		_, err = s.driver.Client().CreateISCSITargetExtent(ctx, target.ID, extent.ID, iscsiVolumeLUN)
 		if err != nil {
 			return nil, fmt.Errorf("failed to associate target and extent: %w", err)
 		}
@@ -1077,7 +1074,7 @@ func (s *ControllerServer) ensureISCSIChain(ctx context.Context, volumeID, datas
 			return nil, err
 		}
 
-		_, err = s.driver.Client().CreateISCSITargetExtent(ctx, target.ID, extent.ID, 0)
+		_, err = s.driver.Client().CreateISCSITargetExtent(ctx, target.ID, extent.ID, iscsiVolumeLUN)
 		if err != nil {
 			return nil, fmt.Errorf("failed to associate target and extent: %w", err)
 		}
@@ -1179,7 +1176,7 @@ func (s *ControllerServer) createISCSIVolume(ctx context.Context, volumeID, data
 		return nil, fmt.Errorf("failed to create iSCSI extent: %w", err)
 	}
 
-	_, err = s.driver.Client().CreateISCSITargetExtent(ctx, target.ID, extent.ID, 0)
+	_, err = s.driver.Client().CreateISCSITargetExtent(ctx, target.ID, extent.ID, iscsiVolumeLUN)
 	if err != nil {
 		// Full cleanup: extent, target, initiator, auth, dataset
 		s.driver.Client().DeleteISCSIExtent(ctx, extent.ID, &client.ISCSIExtentDeleteOptions{Force: true})
@@ -1207,7 +1204,7 @@ func (s *ControllerServer) createISCSIVolume(ctx context.Context, volumeID, data
 		Protocol:          ProtocolISCSI,
 		TargetIQN:         fullIQN,
 		TargetPortal:      s.driver.ISCSIPortal(),
-		LUN:               0,
+		LUN:               iscsiVolumeLUN,
 		ISCSITargetID:     target.ID,
 		ISCSIExtentID:     extent.ID,
 		ISCSITargetGroups: []client.ISCSITargetGroup{group},
@@ -1458,7 +1455,7 @@ func (s *ControllerServer) createISCSITargetForClone(ctx context.Context, volume
 		return nil, err
 	}
 
-	_, err = s.driver.Client().CreateISCSITargetExtent(ctx, target.ID, extent.ID, 0)
+	_, err = s.driver.Client().CreateISCSITargetExtent(ctx, target.ID, extent.ID, iscsiVolumeLUN)
 	if err != nil {
 		s.driver.Client().DeleteISCSIExtent(ctx, extent.ID, &client.ISCSIExtentDeleteOptions{Force: true})
 		s.driver.Client().DeleteISCSITarget(ctx, target.ID, &client.ISCSITargetDeleteOptions{Force: true})
@@ -1478,7 +1475,7 @@ func (s *ControllerServer) createISCSITargetForClone(ctx context.Context, volume
 		Protocol:          ProtocolISCSI,
 		TargetIQN:         fullIQN,
 		TargetPortal:      s.driver.ISCSIPortal(),
-		LUN:               0,
+		LUN:               iscsiVolumeLUN,
 		ISCSITargetID:     target.ID,
 		ISCSIExtentID:     extent.ID,
 		ISCSITargetGroups: []client.ISCSITargetGroup{group},

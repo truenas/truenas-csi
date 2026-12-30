@@ -13,6 +13,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/go-logr/logr"
 	iscsilib "github.com/kubernetes-csi/csi-lib-iscsi/iscsi"
@@ -29,11 +30,13 @@ const (
 	paramMultipathEnabled   = "iscsi.multipathEnabled"
 	paramPersistentSessions = "iscsi.persistentSessions"
 
-	// How long csi-lib-iscsi waits for the device to appear once logged in:
-	// iscsiRetryCount checks, iscsiCheckInterval seconds apart. The login itself
-	// is bounded separately; see iscsiLoginTimeout.
-	iscsiRetryCount    = 10
-	iscsiCheckInterval = 1
+	// How often staging looks for the disk of the volume's LUN once logged in,
+	// iscsiDeviceWaitInterval apart. The login itself is bounded separately; see
+	// iscsiLoginTimeout.
+	iscsiDeviceWaitAttempts = 10
+
+	// iscsiVolumeLUN is the LUN the controller exports each volume as.
+	iscsiVolumeLUN = 0
 
 	// iscsiadmExitNoObjsFound is iscsiadm's ISCSI_ERR_NO_OBJS_FOUND: the record or
 	// session asked about does not exist.
@@ -64,6 +67,13 @@ var (
 	// SCSI hosts; overridable in tests.
 	iscsiSysBlockDir    = "/sys/block"
 	iscsiSysSCSIHostDir = "/sys/class/scsi_host"
+
+	// iscsiDevDir holds the node's device files; overridable in tests.
+	iscsiDevDir = "/dev"
+
+	// iscsiDeviceWaitInterval separates the looks for a LUN's disk; overridable in
+	// tests.
+	iscsiDeviceWaitInterval = time.Second
 )
 
 const (
@@ -77,10 +87,9 @@ const (
 	iscsiSysPersistentAddress = "persistent_address"
 	iscsiSysPersistentPort    = "persistent_port"
 
-	// iscsiSysSessionLUN0Disks matches, under a session's directory, the disk of
-	// the session's LUN 0 (<host>:<channel>:<target>:<lun>), the one LUN the
-	// controller exports for each volume.
-	iscsiSysSessionLUN0Disks = "device/target*/*:0/block/*"
+	// iscsiSysSessionLUNDisks, given a LUN, matches the LUN's disk under a
+	// session's directory: device/target<H:C:T>/<H:C:T:L>/block/<disk>.
+	iscsiSysSessionLUNDisks = "device/target*/*:%d/block/*"
 
 	// Under a disk in iscsiSysBlockDir: the devices built on it, the uuid of a
 	// device-mapper device among them, and the file that makes the kernel read
@@ -173,57 +182,16 @@ func parseISCSIConfig(publishContext, volumeContext map[string]string) (*ISCSICo
 	return config, nil
 }
 
-// buildConnector creates a csi-lib-iscsi Connector from our config
+// buildConnector creates the connector the volume's connector file records: its
+// target, portal and LUN. Staging logs in without it, so it carries no CHAP
+// credentials and none are written to the node's disk.
 func (h *ISCSIHandler) buildConnector(volumeID string, config *ISCSIConfig) *iscsilib.Connector {
-	connector := &iscsilib.Connector{
+	return &iscsilib.Connector{
 		VolumeName:    volumeID,
 		TargetIqn:     config.TargetIQN,
 		TargetPortals: []string{config.TargetPortal},
 		Lun:           config.LUN,
-		RetryCount:    iscsiRetryCount,
-		CheckInterval: iscsiCheckInterval,
-		// No SendTargets discovery: the publish context already names the target
-		// and portal, and discovery fails outright on an appliance that requires
-		// discovery authentication, which TrueNAS enables for every initiator as
-		// soon as any auth entry asks for it.
-		DoDiscovery: false,
-		// Despite the name, this is csi-lib-iscsi's only path that creates the node
-		// record, and the only one that writes session CHAP credentials to it
-		// before logging in. Discovery secrets stay empty, so nothing is written
-		// for discovery.
-		DoCHAPDiscovery: true,
 	}
-
-	if config.CHAPUsername != "" && config.CHAPPassword != "" {
-		connector.AuthType = iscsiAuthTypeCHAP
-		connector.SessionSecrets = iscsilib.Secrets{
-			SecretsType: iscsiAuthTypeCHAP,
-			UserName:    config.CHAPUsername,
-			Password:    config.CHAPPassword,
-			// Mutual CHAP: the credentials the target must present in return.
-			UserNameIn: config.CHAPUsernameIn,
-			PasswordIn: config.CHAPPasswordIn,
-		}
-	}
-
-	return connector
-}
-
-// ensureIPv4Portal rejects IPv6 iSCSI portals with an actionable error. The pinned
-// csi-lib-iscsi mis-parses IPv6 portal addresses (it splits the portal on ":"), so
-// the device by-path it waits for never matches the real udev symlink and staging
-// fails after many retries with an opaque "failed to find device path". Fail fast
-// with a clear message instead. IPv6-only clusters should use NFS.
-func ensureIPv4Portal(portal string) error {
-	host := portal
-	if h, _, err := net.SplitHostPort(portal); err == nil {
-		host = h
-	}
-	host = strings.Trim(host, "[]")
-	if ip := net.ParseIP(host); ip != nil && ip.To4() == nil {
-		return fmt.Errorf("iSCSI portal %q is IPv6, which is not supported (csi-lib-iscsi mis-parses IPv6 portals) — use an IPv4 portal, or NFS on IPv6-only clusters", portal)
-	}
-	return nil
 }
 
 // Stage implements iSCSI volume staging (login and device setup)
@@ -240,37 +208,25 @@ func (h *ISCSIHandler) Stage(ctx context.Context, req *StageRequest) (*StageResu
 		return nil, fmt.Errorf("iSCSI target portal and IQN are required (check StorageClass parameters and controller publish context)")
 	}
 
-	if err := ensureIPv4Portal(config.TargetPortal); err != nil {
-		return nil, err
-	}
-
-	// Log in with time to finish, before csi-lib-iscsi's fixed 3-second limit
-	// applies; it then finds the session and only waits for the device.
+	// The driver logs in and finds the LUN's disk itself. csi-lib-iscsi's connect
+	// gives iscsiadm a fixed 3 seconds and splits portals on ":", which IPv6
+	// portals do not survive.
 	if err := h.ensureISCSISession(ctx, config, iscsiLoginTimeout); err != nil {
 		return nil, err
 	}
-
-	// Build connector for csi-lib-iscsi
-	connector := h.buildConnector(req.VolumeID, config)
-
-	// Connect to iSCSI target
-	h.log.V(LogLevelDebug).Info("Connecting to iSCSI target", "portal", config.TargetPortal, "iqn", config.TargetIQN, "lun", config.LUN)
-	devicePath, err := iscsilib.Connect(*connector)
+	devicePath, err := h.waitForTargetDevice(ctx, config.TargetIQN, config.LUN)
 	if err != nil {
-		return nil, fmt.Errorf("failed to connect to iSCSI target %s at %s: %w", config.TargetIQN, config.TargetPortal, iscsiadmError(err))
+		return nil, fmt.Errorf("logged in to iSCSI target %s at %s, but the disk of LUN %d did not appear: %w",
+			config.TargetIQN, config.TargetPortal, config.LUN, err)
 	}
-
 	h.log.V(LogLevelDebug).Info("iSCSI connected", "device", devicePath)
 
-	// Persist connector info for cleanup on unstage.
-	// Connect() takes a value copy so device info isn't populated in our
-	// original connector. We must set it from the returned devicePath so that
-	// block volume publish can find the device later.
-	if devicePath != "" {
-		deviceName := filepath.Base(devicePath) // e.g. "sda" from "/dev/sda"
-		connector.MountTargetDevice = &iscsilib.Device{Name: deviceName}
-		connector.Devices = []iscsilib.Device{{Name: deviceName}}
-	}
+	// The connector file records the target and the device, for unstage, block
+	// publish and expansion.
+	connector := h.buildConnector(req.VolumeID, config)
+	deviceName := filepath.Base(devicePath) // e.g. "sda" from "/dev/sda"
+	connector.MountTargetDevice = &iscsilib.Device{Name: deviceName}
+	connector.Devices = []iscsilib.Device{{Name: deviceName}}
 	cpath := connectorPath(req.VolumeID)
 	if err := iscsilib.PersistConnector(connector, cpath); err != nil {
 		h.log.Info("Failed to persist connector info", "error", err)
@@ -421,6 +377,17 @@ type iscsiSession struct {
 // makeISCSITargetSuffix(volumeID), so the sessions are found without a connector
 // file, the IQN base, the API or a mount.
 func iscsiVolumeSessions(volumeID string) ([]iscsiSession, error) {
+	suffix := ":" + makeISCSITargetSuffix(volumeID)
+	return iscsiSessions(func(iqn string) bool { return strings.HasSuffix(iqn, suffix) })
+}
+
+// iscsiTargetSessions returns the node's sessions to the target iqn.
+func iscsiTargetSessions(iqn string) ([]iscsiSession, error) {
+	return iscsiSessions(func(target string) bool { return target == iqn })
+}
+
+// iscsiSessions returns the node's sessions to the targets match accepts.
+func iscsiSessions(match func(iqn string) bool) ([]iscsiSession, error) {
 	entries, err := os.ReadDir(iscsiSysSessionDir)
 	if err != nil {
 		if os.IsNotExist(err) {
@@ -428,7 +395,6 @@ func iscsiVolumeSessions(volumeID string) ([]iscsiSession, error) {
 		}
 		return nil, fmt.Errorf("listing iSCSI sessions: %w", err)
 	}
-	suffix := ":" + makeISCSITargetSuffix(volumeID)
 	var sessions []iscsiSession
 	for _, e := range entries {
 		id, ok := strings.CutPrefix(e.Name(), iscsiSysSessionPrefix)
@@ -439,11 +405,51 @@ func iscsiVolumeSessions(volumeID string) ([]iscsiSession, error) {
 		if err != nil {
 			continue // a session ending as we look
 		}
-		if iqn := strings.TrimSpace(string(data)); strings.HasSuffix(iqn, suffix) {
+		if iqn := strings.TrimSpace(string(data)); match(iqn) {
 			sessions = append(sessions, iscsiSession{id: id, targetIQN: iqn})
 		}
 	}
 	return sessions, nil
+}
+
+// waitForTargetDevice returns the path of the block device of LUN lun of the node's
+// sessions to the target iqn (see iscsiSessionsDevice) once it appears. The device
+// is found in sysfs from the session, so no portal is parsed and IPv6 portals work.
+// If the disk is not there at first, the sessions are rescanned once, which brings
+// in a LUN mapped after the session logged in.
+func (h *ISCSIHandler) waitForTargetDevice(ctx context.Context, iqn string, lun int32) (string, error) {
+	rescanned := false
+	for attempt := 1; ; attempt++ {
+		sessions, err := iscsiTargetSessions(iqn)
+		if err != nil {
+			return "", err
+		}
+		if len(sessions) == 0 {
+			return "", fmt.Errorf("the node has no session to %s", iqn)
+		}
+		if device := iscsiSessionsDevice(sessions, lun); device != "" {
+			path := filepath.Join(iscsiDevDir, device)
+			if _, err := os.Stat(path); err == nil {
+				return path, nil
+			}
+		}
+		if !rescanned {
+			rescanned = true
+			for _, s := range sessions {
+				if _, err := runISCSIAdm(ctx, iscsiadmTimeout, "-m", "session", "-r", s.id, "-R"); err != nil {
+					h.log.V(LogLevelDebug).Info("Failed to rescan iSCSI session", "session", s.id, "error", iscsiadmError(err))
+				}
+			}
+		}
+		if attempt >= iscsiDeviceWaitAttempts {
+			return "", fmt.Errorf("no disk after %d looks, %s apart", iscsiDeviceWaitAttempts, iscsiDeviceWaitInterval)
+		}
+		select {
+		case <-ctx.Done():
+			return "", ctx.Err()
+		case <-time.After(iscsiDeviceWaitInterval):
+		}
+	}
 }
 
 // iscsiVolumeTarget returns the target the node's sessions for volumeID are logged in
@@ -511,13 +517,13 @@ func iscsiSessionPortals(id string) ([]string, error) {
 	return portals, nil
 }
 
-// iscsiSessionsDevice returns the block device staging uses for the LUN sessions
-// expose: the multipath device built on the session disks if there is one, else
-// the disk. It returns "" when no disk is attached.
-func iscsiSessionsDevice(sessions []iscsiSession) string {
+// iscsiSessionsDevice returns the block device to use for LUN lun of sessions: the
+// multipath device built on the session disks if there is one, else the disk. It
+// returns "" when no disk of the LUN is attached.
+func iscsiSessionsDevice(sessions []iscsiSession, lun int32) string {
 	var disk string
 	for _, s := range sessions {
-		matches, _ := filepath.Glob(filepath.Join(iscsiSysSessionDir, iscsiSysSessionPrefix+s.id, iscsiSysSessionLUN0Disks))
+		matches, _ := filepath.Glob(filepath.Join(iscsiSysSessionDir, iscsiSysSessionPrefix+s.id, fmt.Sprintf(iscsiSysSessionLUNDisks, lun)))
 		for _, m := range matches {
 			name := filepath.Base(m)
 			if holder := multipathHolder(name); holder != "" {
@@ -582,7 +588,7 @@ func (h *ISCSIHandler) recoverConnector(volumeID string) (*iscsilib.Connector, e
 	if err != nil {
 		return nil, err
 	}
-	device := iscsiSessionsDevice(sessions)
+	device := iscsiSessionsDevice(sessions, iscsiVolumeLUN)
 	if device == "" {
 		return nil, fmt.Errorf("logged in to %s, but no disk of the volume's LUN is attached", iqn)
 	}

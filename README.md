@@ -246,10 +246,10 @@ squashed. Requires the workload to set a pod `securityContext.fsGroup`. See
 | `iscsi.multipathEnabled` | Enable multipath for the session (node-side); default `false` | `true`, `false` |
 | `iscsi.persistentSessions` | Keep the iSCSI session persistent (node-side); default `false` | `true`, `false` |
 
-> **IPv4 only:** iSCSI portals must be IPv4. The pinned `csi-lib-iscsi` mis-parses
-> IPv6 portal addresses, so iSCSI staging fails on IPv6-only clusters — use NFS
-> there. The driver fails fast with a clear error if an IPv6 iSCSI portal is
-> configured.
+> **IPv6:** the iSCSI portal can be an IPv6 address, written in brackets with the
+> port (`[fd00::10]:3260`). The TrueNAS portal must listen on that address or on
+> `::` (Shares > iSCSI > Portals); one that listens only on `0.0.0.0` does not
+> serve IPv6.
 
 > **CHAP:** each volume gets its own auth group on TrueNAS, which is removed with
 > the volume. The driver never turns on discovery authentication, and nodes log in
