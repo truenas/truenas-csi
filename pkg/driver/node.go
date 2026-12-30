@@ -2,6 +2,7 @@ package driver
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -345,6 +346,12 @@ func (s *NodeServer) NodeStageVolume(ctx context.Context, req *csi.NodeStageVolu
 
 	// Stage volume
 	if _, err := handler.Stage(ctx, stageReq); err != nil {
+		// The volume is still in use on this node, which is what the spec's code for
+		// exceeding a single-node volume's capabilities says.
+		var mounted *diskMountedError
+		if errors.As(err, &mounted) {
+			return nil, status.Error(codes.FailedPrecondition, err.Error())
+		}
 		return nil, status.Errorf(codes.Internal, "failed to stage volume: %v", err)
 	}
 

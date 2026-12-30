@@ -220,6 +220,9 @@ func (h *ISCSIHandler) Stage(ctx context.Context, req *StageRequest) (*StageResu
 			config.TargetIQN, config.TargetPortal, config.LUN, err)
 	}
 	h.log.V(LogLevelDebug).Info("iSCSI connected", "device", devicePath)
+	if err := checkDiskNotMounted(h.log, req.VolumeID, devicePath); err != nil {
+		return nil, err
+	}
 
 	// The connector file records the target and the device, for unstage, block
 	// publish and expansion.

@@ -306,7 +306,8 @@ func fakeStagedSession(t *testing.T) {
 }
 
 // fakeISCSIDevices points iscsiDevDir at a temporary directory holding device files
-// with the given names. Restored automatically at test cleanup.
+// with the given names, none of them mounted. Restored automatically at test
+// cleanup.
 func fakeISCSIDevices(t *testing.T, names ...string) {
 	t.Helper()
 	dir := t.TempDir()
@@ -318,6 +319,7 @@ func fakeISCSIDevices(t *testing.T, names ...string) {
 	orig := iscsiDevDir
 	iscsiDevDir = dir
 	t.Cleanup(func() { iscsiDevDir = orig })
+	fakeDiskMounts(t, nil)
 }
 
 // Staging logs in itself, with time for a slow login, then finds the LUN's disk
