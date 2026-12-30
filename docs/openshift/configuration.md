@@ -111,6 +111,39 @@ status:
       lastTransitionTime: "2026-01-20T00:00:00Z"
 ```
 
+### Who Can Create or Edit a TrueNASCSI
+
+A `TrueNASCSI` decides what runs as root on every node: the node plugin runs
+privileged, from the image in `spec.driverImage`. Creating or editing one is a
+cluster administrator's task.
+
+The resource is cluster-scoped, so the `admin` or `edit` role in a single namespace
+does not allow it. But OLM Classic, which installs the operator from OperatorHub,
+adds full access to `TrueNASCSI` to the default `admin` role, and create, update,
+patch and delete access to the default `edit` role. Anyone bound to either role
+cluster-wide, through a ClusterRoleBinding, can then manage it. To prevent that,
+turn off OLM's role aggregation:
+
+```yaml
+apiVersion: operators.coreos.com/v1
+kind: OLMConfig
+metadata:
+  name: cluster
+spec:
+  features:
+    roleAggregation:
+      disable: true
+```
+
+OLM then removes the access it added. Before applying this, give users who need
+another operator's resources access directly, or keep those APIs aggregated by
+listing them under `roleAggregation.enableAPIs`, leaving `TrueNASCSI` out. New
+clusters on OpenShift 5.1 and later have role aggregation turned off by default.
+
+To let specific users manage `TrueNASCSI` resources, bind them to the operator's
+own roles: `operator-truenascsi-editor-role` to create, change and delete them, or
+`operator-truenascsi-viewer-role` to read them.
+
 ## API Credentials Secret
 
 Create a Secret containing your TrueNAS API key:
