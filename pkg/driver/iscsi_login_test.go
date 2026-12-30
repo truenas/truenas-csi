@@ -4,6 +4,7 @@ import (
 	"context"
 	"os"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"testing"
@@ -91,38 +92,39 @@ func countCalls(calls []string, want string) int {
 	return n
 }
 
-// Reproduces the report: a login that takes longer than csi-lib-iscsi's fixed 3
-// seconds fails every time on its own, and succeeds once the driver logs in first.
-func TestEnsureISCSISession_OutlastsTheLibraryLimit(t *testing.T) {
+// A login can take longer than the 3 seconds csi-lib-iscsi gave iscsiadm, after
+// which its connect failed every time.
+func TestEnsureISCSISession_WaitsForASlowLogin(t *testing.T) {
+	f := slowISCSIAdm{dir: t.TempDir(), loginDelay: "4"}
+	f.install(t)
 	h := &ISCSIHandler{log: logr.Discard()}
+	if err := h.ensureISCSISession(context.Background(), loginTestConfig(), iscsiLoginTimeout); err != nil {
+		t.Fatalf("ensureISCSISession() with a 4-second login = %v", err)
+	}
+	if n := countCalls(f.calls(t), " -l"); n != 1 {
+		t.Errorf("logins = %d, want 1; calls:\n%s", n, strings.Join(f.calls(t), "\n"))
+	}
+}
 
-	t.Run("csi-lib-iscsi alone gives up", func(t *testing.T) {
-		f := slowISCSIAdm{dir: t.TempDir(), loginDelay: "4"}
-		f.install(t)
-		connector := h.buildConnector("pvc-abc", loginTestConfig())
-		connector.RetryCount, connector.CheckInterval = 1, 1
-		_, err := connector.Connect()
-		if err == nil || !strings.Contains(err.Error(), "deadline exceeded") {
-			t.Fatalf("Connect() with a 4-second login = %v, want the library's 3-second timeout", err)
-		}
-	})
+// Without CHAP the node record is still created directly, not through discovery.
+func TestEnsureISCSISession_WithoutCHAP(t *testing.T) {
+	f := slowISCSIAdm{dir: t.TempDir(), loginDelay: "0"}
+	f.install(t)
+	if err := (&ISCSIHandler{log: logr.Discard()}).ensureISCSISession(context.Background(), loginTestConfig(), iscsiLoginTimeout); err != nil {
+		t.Fatalf("ensureISCSISession() = %v", err)
+	}
 
-	t.Run("logging in first", func(t *testing.T) {
-		f := slowISCSIAdm{dir: t.TempDir(), loginDelay: "4"}
-		f.install(t)
-		if err := h.ensureISCSISession(context.Background(), loginTestConfig(), iscsiLoginTimeout); err != nil {
-			t.Fatalf("ensureISCSISession() = %v", err)
-		}
-
-		// csi-lib-iscsi then finds the session and does not log in again. Its
-		// connect still fails here, on waiting for a device the stand-in never makes.
-		connector := h.buildConnector("pvc-abc", loginTestConfig())
-		connector.RetryCount, connector.CheckInterval = 1, 1
-		_, _ = connector.Connect()
-		if n := countCalls(f.calls(t), " -l"); n != 1 {
-			t.Errorf("logins = %d, want 1: csi-lib-iscsi logged in again; calls:\n%s", n, strings.Join(f.calls(t), "\n"))
-		}
-	})
+	calls := f.calls(t)
+	node := "-m node -T " + connectTestIQN + " -p " + connectTestPortal
+	create := indexOf(calls, node+" -I default -o new")
+	login := indexOf(calls, node+" -l")
+	if create < 0 || login < 0 || create > login {
+		t.Fatalf("want the node record created, then logged in; iscsiadm calls:\n%s", strings.Join(calls, "\n"))
+	}
+	if i := indexOf(calls, "node.session.auth"); i >= 0 {
+		t.Errorf("session CHAP set for a volume without it: %s", calls[i])
+	}
+	assertNoDiscovery(t, calls)
 }
 
 func TestEnsureISCSISession_ReusesAnExistingSession(t *testing.T) {
@@ -263,11 +265,17 @@ func TestEnsureISCSISession_CHAP(t *testing.T) {
 		if update < 0 || login < 0 || update > login {
 			t.Fatalf("want the CHAP update before the login; calls:\n%s", strings.Join(calls, "\n"))
 		}
-		for _, want := range []string{"node.session.auth.username -v openshift ", "node.session.auth.password_in -v testtesttest2"} {
+		for _, want := range []string{
+			"node.session.auth.username -v openshift ",
+			"node.session.auth.password -v testtesttest1",
+			"node.session.auth.username_in -v openshift-target",
+			"node.session.auth.password_in -v testtesttest2",
+		} {
 			if !strings.Contains(calls[update], want) {
 				t.Errorf("CHAP update lacks %q: %s", want, calls[update])
 			}
 		}
+		assertNoDiscovery(t, calls)
 	})
 
 	t.Run("a failed update keeps the secrets out of the error", func(t *testing.T) {
@@ -283,15 +291,45 @@ func TestEnsureISCSISession_CHAP(t *testing.T) {
 	})
 }
 
-// Stage has to log in before handing over to csi-lib-iscsi. Without that, the
-// 4-second login here would end in the library's 3-second timeout.
-func TestStage_LogsInBeforeTheLibrary(t *testing.T) {
+// stageTestDisk is the disk of the session fakeStagedSession makes, a name no
+// machine running the tests has.
+const stageTestDisk = "sdzv"
+
+// fakeStagedSession makes the node's sysfs hold session 1, to connectTestIQN, with
+// stageTestDisk as the disk of LUN 0, and the disk's device file.
+func fakeStagedSession(t *testing.T) {
+	t.Helper()
+	fakeISCSISysfs(t, map[string]fakeISCSISession{
+		"1": {targetIQN: connectTestIQN, portals: [][2]string{{"10.0.0.1", "3260"}}, disks: map[int]string{0: stageTestDisk}},
+	})
+	fakeISCSIDevices(t, stageTestDisk)
+}
+
+// fakeISCSIDevices points iscsiDevDir at a temporary directory holding device files
+// with the given names. Restored automatically at test cleanup.
+func fakeISCSIDevices(t *testing.T, names ...string) {
+	t.Helper()
+	dir := t.TempDir()
+	for _, name := range names {
+		if err := os.WriteFile(filepath.Join(dir, name), nil, 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	orig := iscsiDevDir
+	iscsiDevDir = dir
+	t.Cleanup(func() { iscsiDevDir = orig })
+}
+
+// Staging logs in itself, with time for a slow login, then finds the LUN's disk
+// from the session and records it, with no CHAP secret, in the connector file.
+func TestStage_FindsTheDiskOfTheSession(t *testing.T) {
 	useTempConnectorDir(t)
 	f := slowISCSIAdm{dir: t.TempDir(), loginDelay: "4"}
 	f.install(t)
+	fakeStagedSession(t)
 
 	h := &ISCSIHandler{log: logr.Discard()}
-	_, err := h.Stage(context.Background(), &StageRequest{
+	result, err := h.Stage(context.Background(), &StageRequest{
 		VolumeID:    "tank/pvc-abc",
 		StagingPath: filepath.Join(t.TempDir(), "staging"),
 		PublishContext: map[string]string{
@@ -299,14 +337,128 @@ func TestStage_LogsInBeforeTheLibrary(t *testing.T) {
 			PublishContextTargetIQN:    connectTestIQN,
 			PublishContextLUN:          "0",
 		},
+		VolumeContext: map[string]string{paramCHAPUsername: "openshift", paramCHAPPassword: "testtesttest1"},
 		IsBlockVolume: true,
 	})
-
-	// The stand-in never makes a device, so staging still fails, but past the login.
-	if err == nil || strings.Contains(err.Error(), "deadline exceeded") {
-		t.Fatalf("Stage() = %v, want it past the login and waiting on the device", err)
+	if err != nil {
+		t.Fatalf("Stage() = %v", err)
+	}
+	if want := filepath.Join(iscsiDevDir, stageTestDisk); result.DevicePath != want {
+		t.Errorf("device = %s, want %s", result.DevicePath, want)
 	}
 	if n := countCalls(f.calls(t), " -l"); n != 1 {
 		t.Errorf("logins = %d, want 1; calls:\n%s", n, strings.Join(f.calls(t), "\n"))
+	}
+
+	data, err := os.ReadFile(connectorPath("tank/pvc-abc"))
+	if err != nil {
+		t.Fatalf("connector file: %v", err)
+	}
+	if !strings.Contains(string(data), stageTestDisk) {
+		t.Errorf("connector file does not name the disk: %s", data)
+	}
+	if strings.Contains(string(data), "testtesttest1") {
+		t.Errorf("connector file holds the CHAP secret: %s", data)
+	}
+}
+
+// rescanningISCSIAdm installs a stand-in iscsiadm on PATH that records its calls
+// and, when asked to rescan a session, runs onRescan. It returns the calls.
+func rescanningISCSIAdm(t *testing.T, onRescan string) func() []string {
+	t.Helper()
+	dir := t.TempDir()
+	script := "#!/bin/sh\necho \"$@\" >> " + dir + "/calls\ncase \"$*\" in *' -R'*) " + onRescan + " ;; esac\nexit 0\n"
+	if err := os.WriteFile(filepath.Join(dir, "iscsiadm"), []byte(script), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", dir+string(os.PathListSeparator)+os.Getenv("PATH"))
+	return func() []string {
+		out, _ := os.ReadFile(filepath.Join(dir, "calls"))
+		return strings.Split(strings.TrimSpace(string(out)), "\n")
+	}
+}
+
+// A LUN mapped after the session logged in appears once the session is rescanned.
+func TestWaitForTargetDevice_RescansTheSession(t *testing.T) {
+	fakeISCSISysfs(t, map[string]fakeISCSISession{"1": {targetIQN: connectTestIQN}})
+	fakeISCSIDevices(t, stageTestDisk)
+	disk := filepath.Join(iscsiSysSessionDir, "session1", "device", "target7:0:0", "7:0:0:0", "block", stageTestDisk)
+	calls := rescanningISCSIAdm(t, "mkdir -p "+disk)
+
+	h := &ISCSIHandler{log: logr.Discard()}
+	device, err := h.waitForTargetDevice(context.Background(), connectTestIQN, iscsiVolumeLUN)
+	if err != nil {
+		t.Fatalf("waitForTargetDevice() = %v", err)
+	}
+	if want := filepath.Join(iscsiDevDir, stageTestDisk); device != want {
+		t.Errorf("device = %s, want %s", device, want)
+	}
+	if indexOf(calls(), "-m session -r 1 -R") < 0 {
+		t.Errorf("session 1 was not rescanned; calls: %v", calls())
+	}
+}
+
+func TestWaitForTargetDevice_Failures(t *testing.T) {
+	orig := iscsiDeviceWaitInterval
+	iscsiDeviceWaitInterval = time.Millisecond
+	t.Cleanup(func() { iscsiDeviceWaitInterval = orig })
+	h := &ISCSIHandler{log: logr.Discard()}
+
+	t.Run("no disk ever appears", func(t *testing.T) {
+		fakeISCSISysfs(t, map[string]fakeISCSISession{"1": {targetIQN: connectTestIQN}})
+		calls := rescanningISCSIAdm(t, ":")
+		if _, err := h.waitForTargetDevice(context.Background(), connectTestIQN, iscsiVolumeLUN); err == nil {
+			t.Fatal("waitForTargetDevice() = nil error, want one")
+		}
+		if n := countCalls(calls(), " -R"); n != 1 {
+			t.Errorf("rescans = %d, want 1; calls: %v", n, calls())
+		}
+	})
+
+	t.Run("only another LUN's disk", func(t *testing.T) {
+		fakeISCSISysfs(t, map[string]fakeISCSISession{"1": {targetIQN: connectTestIQN, disks: map[int]string{1: stageTestDisk}}})
+		fakeISCSIDevices(t, stageTestDisk)
+		rescanningISCSIAdm(t, ":")
+		if device, err := h.waitForTargetDevice(context.Background(), connectTestIQN, iscsiVolumeLUN); err == nil {
+			t.Fatalf("waitForTargetDevice() = %s, want an error", device)
+		}
+	})
+
+	t.Run("a disk with no device file yet", func(t *testing.T) {
+		fakeISCSISysfs(t, map[string]fakeISCSISession{"1": {targetIQN: connectTestIQN, disks: map[int]string{0: stageTestDisk}}})
+		fakeISCSIDevices(t)
+		rescanningISCSIAdm(t, ":")
+		if device, err := h.waitForTargetDevice(context.Background(), connectTestIQN, iscsiVolumeLUN); err == nil {
+			t.Fatalf("waitForTargetDevice() = %s, want an error", device)
+		}
+	})
+
+	t.Run("no session", func(t *testing.T) {
+		fakeISCSISysfs(t, map[string]fakeISCSISession{"1": {targetIQN: connectTestIQN + "-other", disks: map[int]string{0: stageTestDisk}}})
+		fakeISCSIDevices(t, stageTestDisk)
+		if device, err := h.waitForTargetDevice(context.Background(), connectTestIQN, iscsiVolumeLUN); err == nil {
+			t.Fatalf("waitForTargetDevice() = %s, want an error", device)
+		}
+	})
+}
+
+const (
+	connectTestIQN    = "iqn.2005-10.org.freenas.ctl:csi-pvc-abc"
+	connectTestPortal = "10.0.0.1:3260"
+)
+
+func indexOf(calls []string, want string) int {
+	return slices.IndexFunc(calls, func(c string) bool { return strings.Contains(c, want) })
+}
+
+// SendTargets discovery fails on an appliance that requires discovery
+// authentication, which TrueNAS turns on for every initiator once any auth entry
+// asks for it, so the node must never depend on it.
+func assertNoDiscovery(t *testing.T, calls []string) {
+	t.Helper()
+	for _, c := range calls {
+		if strings.Contains(c, "discovery") {
+			t.Errorf("iscsiadm ran discovery: %s", c)
+		}
 	}
 }

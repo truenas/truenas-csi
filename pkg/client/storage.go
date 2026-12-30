@@ -3,6 +3,7 @@ package client
 import (
 	"context"
 	"fmt"
+	"net"
 	"regexp"
 	"slices"
 	"strconv"
@@ -1109,7 +1110,8 @@ func (c *Client) QueryISCSIPortals(ctx context.Context) ([]ISCSIPortal, error) {
 }
 
 // GetISCSIPortalByAddress finds the iSCSI portal that listens on any of the given
-// addresses, or on all addresses. Returns nil if no matching portal is found.
+// addresses, or on all addresses of its family. Returns nil if no matching portal
+// is found.
 func (c *Client) GetISCSIPortalByAddress(ctx context.Context, addresses ...string) (*ISCSIPortal, error) {
 	portals, err := c.QueryISCSIPortals(ctx)
 	if err != nil {
@@ -1118,12 +1120,41 @@ func (c *Client) GetISCSIPortalByAddress(ctx context.Context, addresses ...strin
 
 	for i := range portals {
 		for _, listen := range portals[i].Listen {
-			if listen.IP == "0.0.0.0" || slices.Contains(addresses, listen.IP) {
+			if portalListensOn(listen.IP, addresses) {
 				return &portals[i], nil
 			}
 		}
 	}
 	return nil, nil
+}
+
+// portalListensOn reports whether a portal listening on listenIP takes connections
+// for one of addresses: it listens on the address itself, written any way, or on
+// the wildcard address of the address's family (0.0.0.0 for IPv4, :: for IPv6).
+// Addresses that are not IPs, a host name that did not resolve, match either
+// wildcard.
+func portalListensOn(listenIP string, addresses []string) bool {
+	listen := net.ParseIP(listenIP)
+	if listen == nil {
+		return slices.Contains(addresses, listenIP)
+	}
+	anyIP := false
+	for _, a := range addresses {
+		ip := net.ParseIP(a)
+		if ip == nil {
+			continue
+		}
+		anyIP = true
+		if listen.Equal(ip) || (listen.IsUnspecified() && isIPv4(listen) == isIPv4(ip)) {
+			return true
+		}
+	}
+	return !anyIP && listen.IsUnspecified()
+}
+
+// isIPv4 reports whether ip is an IPv4 address, IPv4-mapped IPv6 ones included.
+func isIPv4(ip net.IP) bool {
+	return ip.To4() != nil
 }
 
 // ISCSIGlobalConfig is the iSCSI global configuration (iscsi.global.config).

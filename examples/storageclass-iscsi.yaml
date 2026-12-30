@@ -1,9 +1,6 @@
 # iSCSI StorageClass — full parameter reference
 # Creates ReadWriteOnce block volumes backed by ZVOLs on TrueNAS.
 #
-# NOTE: iSCSI portals must be IPv4. On IPv6-only clusters use NFS — the pinned
-# csi-lib-iscsi mis-parses IPv6 portals.
-#
 # Only "protocol" is required. Every other parameter below is optional; the value
 # shown is the default (commented) unless the line is uncommented. Parameters not
 # valid for iSCSI (e.g. nfs.*, nvmeof.*) are ignored if set.

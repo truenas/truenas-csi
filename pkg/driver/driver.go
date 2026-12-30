@@ -367,25 +367,15 @@ func NewDriver(config *DriverConfig) (*Driver, error) {
 		}
 	}
 
-	// Derive iSCSI portal from TrueNAS URL if not explicitly set (default port 3260)
+	// Derive the iSCSI and NVMe-oF portals from the TrueNAS URL if not set
 	if config.ISCSIPortal == "" {
-		if parsedURL, err := url.Parse(config.TrueNASURL); err == nil {
-			host := parsedURL.Hostname()
-			if host != "" {
-				config.ISCSIPortal = host + ":3260"
-				log.V(LogLevelInfo).Info("Derived iSCSI portal from TrueNAS URL", "iscsiPortal", config.ISCSIPortal)
-			}
+		if config.ISCSIPortal = portalFromURL(config.TrueNASURL, iscsiDefaultPort); config.ISCSIPortal != "" {
+			log.V(LogLevelInfo).Info("Derived iSCSI portal from TrueNAS URL", "iscsiPortal", config.ISCSIPortal)
 		}
 	}
-
-	// Derive NVMe-oF portal from TrueNAS URL if not explicitly set (default port 4420)
 	if config.NVMeOFPortal == "" {
-		if parsedURL, err := url.Parse(config.TrueNASURL); err == nil {
-			host := parsedURL.Hostname()
-			if host != "" {
-				config.NVMeOFPortal = fmt.Sprintf("%s:%d", host, client.NVMeDefaultPort)
-				log.V(LogLevelInfo).Info("Derived NVMe-oF portal from TrueNAS URL", "nvmeofPortal", config.NVMeOFPortal)
-			}
+		if config.NVMeOFPortal = portalFromURL(config.TrueNASURL, strconv.Itoa(client.NVMeDefaultPort)); config.NVMeOFPortal != "" {
+			log.V(LogLevelInfo).Info("Derived NVMe-oF portal from TrueNAS URL", "nvmeofPortal", config.NVMeOFPortal)
 		}
 	}
 
@@ -984,6 +974,16 @@ func (d *Driver) NVMeOFPortID(ctx context.Context) (int, error) {
 	d.nvmeofPortID = created.ID
 	d.log.V(LogLevelInfo).Info("Resolved NVMe-oF port ID", "portal", d.nvmeofPortal, "portID", d.nvmeofPortID)
 	return d.nvmeofPortID, nil
+}
+
+// portalFromURL returns the portal "host:port" at the host of the TrueNAS URL
+// rawURL, with an IPv6 host in brackets, or "" when the URL has no host.
+func portalFromURL(rawURL, port string) string {
+	parsed, err := url.Parse(rawURL)
+	if err != nil || parsed.Hostname() == "" {
+		return ""
+	}
+	return net.JoinHostPort(parsed.Hostname(), port)
 }
 
 // splitNVMeOFPortal splits a "host:port" portal into host and numeric port,
