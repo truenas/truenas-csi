@@ -232,7 +232,7 @@ func (f *fakeTrueNAS) handleSnapshot(method string, params []any) (any, *client.
 		opts, _ := params[0].(map[string]any)
 		dst := fmt.Sprint(opts["dataset_dst"])
 		f.records["pool.dataset"] = append(f.records["pool.dataset"], map[string]any{
-			"id": dst, "name": dst, "type": datasetTypeVolume, "origin": opts["snapshot"],
+			"id": dst, "name": dst, "type": datasetTypeVolume, "origin": fakeOrigin(fmt.Sprint(opts["snapshot"])),
 		})
 		return true, nil, true
 	case "pool.snapshot.delete":
@@ -254,19 +254,42 @@ func (f *fakeTrueNAS) handleSnapshot(method string, params []any) (any, *client.
 		return true, nil, true
 	case "pool.dataset.delete":
 		id := fmt.Sprint(params[0])
-		f.remove("pool.dataset", id)
-		// ZFS destroys a deferred snapshot once its last clone is gone, and a
-		// dataset's own snapshots go with it.
-		// Runs under f.mu, so it copies the records rather than calling f.all.
-		for _, snapshot := range append([]map[string]any(nil), f.records["pool.snapshot"]...) {
-			pending := snapshot["properties"].(map[string]any)["defer_destroy"].(map[string]any)["value"] == "on"
-			if snapshot["dataset"] == id || (pending && len(f.clonesOf(fmt.Sprint(snapshot["id"]))) == 0) {
-				f.remove("pool.snapshot", snapshot["id"])
-			}
-		}
+		opts, _ := params[1].(map[string]any)
+		f.destroyDataset(id, opts["recursive"] == true)
 		return true, nil, true
 	}
 	return nil, nil, false
+}
+
+// destroyDataset deletes dataset id as TrueNAS 26 and later do: recursively, it
+// also destroys every dataset cloned from one of its snapshots.
+func (f *fakeTrueNAS) destroyDataset(id string, recursive bool) {
+	if recursive {
+		for _, snapshot := range append([]map[string]any(nil), f.records["pool.snapshot"]...) {
+			if snapshot["dataset"] == id {
+				for _, clone := range f.clonesOf(fmt.Sprint(snapshot["id"])) {
+					f.destroyDataset(clone, true)
+				}
+			}
+		}
+	}
+	f.remove("pool.dataset", id)
+	// ZFS destroys a deferred snapshot once its last clone is gone, and a
+	// dataset's own snapshots go with it.
+	// Runs under f.mu, so it copies the records rather than calling f.all.
+	for _, snapshot := range append([]map[string]any(nil), f.records["pool.snapshot"]...) {
+		pending := snapshot["properties"].(map[string]any)["defer_destroy"].(map[string]any)["value"] == "on"
+		if snapshot["dataset"] == id || (pending && len(f.clonesOf(fmt.Sprint(snapshot["id"]))) == 0) {
+			f.remove("pool.snapshot", snapshot["id"])
+		}
+	}
+}
+
+// fakeOrigin is a dataset's origin property as TrueNAS returns it, for a clone of
+// snapshot: TrueNAS 27 upper-cases "value", so only rawvalue and parsed hold the
+// snapshot's name.
+func fakeOrigin(snapshot string) map[string]any {
+	return map[string]any{"rawvalue": snapshot, "parsed": snapshot, "value": strings.ToUpper(snapshot), "source": "NONE"}
 }
 
 func newFakeSnapshot(dataset, name string) map[string]any {
@@ -280,11 +303,25 @@ func newFakeSnapshot(dataset, name string) map[string]any {
 func (f *fakeTrueNAS) clonesOf(snapshot string) []string {
 	var clones []string
 	for _, ds := range f.records["pool.dataset"] {
-		if fmt.Sprint(ds["origin"]) == snapshot {
+		if fmt.Sprint(fieldValue(ds, "origin.rawvalue")) == snapshot {
 			clones = append(clones, fmt.Sprint(ds["id"]))
 		}
 	}
 	return clones
+}
+
+// fieldValue returns a record's field as a query filter names it, following the
+// dots into nested objects as TrueNAS does ("origin.rawvalue"), or nil.
+func fieldValue(record map[string]any, field string) any {
+	var value any = record
+	for key := range strings.SplitSeq(field, ".") {
+		m, ok := value.(map[string]any)
+		if !ok {
+			return nil
+		}
+		value = m[key]
+	}
+	return value
 }
 
 func (f *fakeTrueNAS) matches(record map[string]any, filters []any) bool {
@@ -293,7 +330,7 @@ func (f *fakeTrueNAS) matches(record map[string]any, filters []any) bool {
 		if len(filter) != 3 {
 			continue
 		}
-		value, want := fmt.Sprint(record[filter[0].(string)]), fmt.Sprint(filter[2])
+		value, want := fmt.Sprint(fieldValue(record, filter[0].(string))), fmt.Sprint(filter[2])
 		switch filter[1] {
 		case "=":
 			if value != want {

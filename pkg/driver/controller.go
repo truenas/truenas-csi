@@ -158,9 +158,9 @@ type ControllerServer struct {
 	// iscsiAuthMu serializes iSCSI auth tag allocation with the auth creation.
 	iscsiAuthMu sync.Mutex
 
-	// cloneSnapshotMu keeps the sweep of leftover clone snapshots from deleting one
-	// a clone in progress is about to use: clones hold it for reading, the sweep
-	// for writing.
+	// cloneSnapshotMu keeps a clone in progress from losing what it clones: clones
+	// hold it for reading; the sweep of leftover clone snapshots, and DeleteVolume
+	// between its check for clones and its delete, for writing.
 	cloneSnapshotMu sync.RWMutex
 }
 
@@ -1227,7 +1227,9 @@ func (s *ControllerServer) createVolumeFromSource(ctx context.Context, req *csi.
 		}
 
 		s.driver.Log().V(LogLevelDebug).Info("Cloning snapshot", "snapshotId", snapshot.SnapshotId, "datasetPath", datasetPath)
+		s.cloneSnapshotMu.RLock()
 		_, err := s.driver.Client().CloneSnapshot(ctx, snapshot.SnapshotId, datasetPath)
+		s.cloneSnapshotMu.RUnlock()
 		if err != nil {
 			if client.IsNotFoundError(err) {
 				return nil, status.Errorf(codes.NotFound, "source snapshot %s not found", snapshot.SnapshotId)
@@ -1598,6 +1600,12 @@ func (s *ControllerServer) DeleteVolume(ctx context.Context, req *csi.DeleteVolu
 	}
 	defer func() { s.driver.metrics.RecordVolumeOperation(protocol, volumeOperationDelete, err) }()
 
+	// Before anything is torn down, so a refused delete leaves the volume whole.
+	// deleteVolumeDataset checks again, under the lock that keeps clones out.
+	if err = s.refuseIfCloned(ctx, req.VolumeId, datasetPath); err != nil {
+		return nil, err
+	}
+
 	// Clean up protocol-specific resources (iSCSI target/extent/auth or NFS share)
 	if volInfo != nil && volInfo.Protocol == ProtocolISCSI {
 		deleteOpts := s.driver.GetISCSIDeleteOptionsFromParameters(volInfo.VolumeContext)
@@ -1646,10 +1654,8 @@ func (s *ControllerServer) DeleteVolume(ctx context.Context, req *csi.DeleteVolu
 	// Delete snapshot tasks
 	s.deleteSnapshotTaskForDataset(ctx, datasetPath)
 
-	// Delete the dataset
-	err = s.driver.Client().DeleteDataset(ctx, datasetPath, &client.DatasetDeleteOptions{Recursive: true, Force: true})
-	if err != nil && !client.IsNotFoundError(err) {
-		return nil, status.Errorf(codes.Internal, "failed to delete volume: %v", err)
+	if err = s.deleteVolumeDataset(ctx, req.VolumeId, datasetPath); err != nil {
+		return nil, err
 	}
 
 	s.driver.Log().V(LogLevelDebug).Info("Volume deleted successfully", "volumeId", req.VolumeId)

@@ -677,6 +677,40 @@ func (c *Client) ListDatasets(ctx context.Context, pool string) ([]Dataset, erro
 	return datasets, nil
 }
 
+// The query filter field and dataset property that hold the snapshot a dataset was
+// cloned from. rawvalue is the snapshot's name as ZFS has it; TrueNAS 27 upper-cases
+// "value".
+const (
+	datasetOriginFilterField = "origin.rawvalue"
+	datasetOriginProperty    = "origin"
+)
+
+// DatasetClones returns the datasets cloned from a snapshot of dataset: deleting
+// dataset with its snapshots would have to destroy them too.
+func (c *Client) DatasetClones(ctx context.Context, dataset string) ([]string, error) {
+	filters := [][]any{{datasetOriginFilterField, "^", dataset + "@"}}
+	options := map[string]any{
+		"select": []string{"name"},
+		"extra": map[string]any{
+			"flat":              true,
+			"retrieve_children": false,
+			"properties":        []string{datasetOriginProperty},
+		},
+	}
+
+	var results []struct {
+		Name string `json:"name"`
+	}
+	if err := c.Call(ctx, methodDatasetQuery, []any{filters, options}, &results); err != nil {
+		return nil, fmt.Errorf("failed to look for datasets cloned from %s: %w", dataset, err)
+	}
+	clones := make([]string, 0, len(results))
+	for _, r := range results {
+		clones = append(clones, r.Name)
+	}
+	return clones, nil
+}
+
 // DeleteDataset deletes a dataset by its path.
 func (c *Client) DeleteDataset(ctx context.Context, path string, options *DatasetDeleteOptions) error {
 	err := c.Call(ctx, methodDatasetDelete, []any{path, options}, nil)
