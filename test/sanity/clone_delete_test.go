@@ -180,10 +180,29 @@ func startControllerTestDriver(t *testing.T) (csi.ControllerClient, *client.Clie
 }
 
 // createTestVolume creates a 1 GiB volume of protocol from source (nil for an
-// empty one) and returns its ID. It is deleted when the test ends.
-func createTestVolume(t *testing.T, cc csi.ControllerClient, name, protocol string, source *csi.VolumeContentSource) string {
+// empty one), with the StorageClass parameters params on top of the protocol, and
+// returns its ID. It is deleted when the test ends.
+func createTestVolume(t *testing.T, cc csi.ControllerClient, name, protocol string, source *csi.VolumeContentSource, params ...map[string]string) string {
 	t.Helper()
-	ctx := context.Background()
+	id, err := tryCreateTestVolume(context.Background(), cc, name, protocol, source, params...)
+	if err != nil {
+		t.Fatalf("CreateVolume(%s): %v", name, err)
+	}
+	t.Cleanup(func() {
+		_, _ = cc.DeleteVolume(context.Background(), &csi.DeleteVolumeRequest{VolumeId: id})
+	})
+	return id
+}
+
+// tryCreateTestVolume is createTestVolume's CreateVolume call, which it returns the
+// error of rather than failing the test, and leaves to the caller to delete.
+func tryCreateTestVolume(ctx context.Context, cc csi.ControllerClient, name, protocol string, source *csi.VolumeContentSource, params ...map[string]string) (string, error) {
+	parameters := map[string]string{"protocol": protocol}
+	for _, p := range params {
+		for k, v := range p {
+			parameters[k] = v
+		}
+	}
 	cv, err := cc.CreateVolume(ctx, &csi.CreateVolumeRequest{
 		Name:          name,
 		CapacityRange: &csi.CapacityRange{RequiredBytes: testVolumeBytes},
@@ -191,15 +210,11 @@ func createTestVolume(t *testing.T, cc csi.ControllerClient, name, protocol stri
 			AccessType: &csi.VolumeCapability_Mount{Mount: &csi.VolumeCapability_MountVolume{}},
 			AccessMode: &csi.VolumeCapability_AccessMode{Mode: csi.VolumeCapability_AccessMode_SINGLE_NODE_WRITER},
 		}},
-		Parameters:          map[string]string{"protocol": protocol},
+		Parameters:          parameters,
 		VolumeContentSource: source,
 	})
 	if err != nil {
-		t.Fatalf("CreateVolume(%s): %v", name, err)
+		return "", err
 	}
-	id := cv.Volume.VolumeId
-	t.Cleanup(func() {
-		_, _ = cc.DeleteVolume(ctx, &csi.DeleteVolumeRequest{VolumeId: id})
-	})
-	return id
+	return cv.Volume.VolumeId, nil
 }

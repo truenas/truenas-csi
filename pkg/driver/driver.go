@@ -636,6 +636,7 @@ func (d *Driver) Run(ctx context.Context) error {
 	if controller, ok := d.controllerServer.(*ControllerServer); ok {
 		go func() {
 			controller.sweepCloneSnapshots(ctx)
+			controller.sweepDetachedCopies(ctx)
 			controller.sweepDeletedVolumes(ctx)
 		}()
 	}

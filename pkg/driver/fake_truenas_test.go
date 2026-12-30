@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"regexp"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -32,7 +33,16 @@ type fakeTrueNAS struct {
 	calls   []fakeCall
 	// fail makes the named method return an error, to interrupt a CreateVolume.
 	fail map[string]bool
+	// copies says how replication.run_onetime jobs go: at once (""), held running
+	// until finishCopies (fakeCopiesHeld), or failing (fakeCopiesFail).
+	copies string
 }
+
+// How the fake's one-time replications go, for fakeTrueNAS.copies.
+const (
+	fakeCopiesHeld = "held"
+	fakeCopiesFail = "fail"
+)
 
 type fakeCall struct {
 	method string
@@ -209,6 +219,25 @@ func (f *fakeTrueNAS) handleJob(method string, params []any) (any, bool) {
 		}
 		f.records["core.job"] = append(f.records["core.job"], job)
 		return job["id"], true
+	case "replication.run_onetime":
+		job := map[string]any{"id": f.nextID, "method": method, "arguments": params, "state": "RUNNING"}
+		f.nextID++
+		f.records["core.job"] = append(f.records["core.job"], job)
+		switch f.copies {
+		case fakeCopiesHeld:
+		case fakeCopiesFail:
+			job["state"], job["error"] = "FAILED", "[EFAULT] zfs receive failed"
+		default:
+			f.finishCopy(job)
+		}
+		return job["id"], true
+	case "core.job_abort":
+		for _, job := range f.records["core.job"] {
+			if fmt.Sprint(job["id"]) == fmt.Sprint(params[0]) {
+				job["state"] = "ABORTED"
+			}
+		}
+		return nil, true
 	case "core.get_jobs":
 		filters, _ := params[0].([]any)
 		matched := []map[string]any{}
@@ -220,6 +249,35 @@ func (f *fakeTrueNAS) handleJob(method string, params []any) (any, bool) {
 		return matched, true
 	}
 	return nil, false
+}
+
+// finishCopy completes a one-time replication as TrueNAS does: the target is
+// created with the snapshot it copied, no origin, and encryption when the copy
+// asked for it. Called with f.mu held.
+func (f *fakeTrueNAS) finishCopy(job map[string]any) {
+	args, _ := job["arguments"].([]any)[0].(map[string]any)
+	sources, _ := args["source_datasets"].([]any)
+	target := fmt.Sprint(args["target_dataset"])
+	name := strings.ReplaceAll(strings.TrimSuffix(strings.TrimPrefix(fmt.Sprint(args["name_regex"]), "^"), "$"), `\`, "")
+	pool, _, _ := strings.Cut(target, "/")
+	dataset := map[string]any{"id": target, "name": target, "pool": pool, "type": datasetTypeFilesystem, "encrypted": args["encryption"] == true}
+	if source := f.find("pool.dataset", fmt.Sprint(sources[0])); source != nil {
+		dataset["type"] = source["type"]
+	}
+	f.records["pool.dataset"] = append(f.records["pool.dataset"], dataset)
+	f.records["pool.snapshot"] = append(f.records["pool.snapshot"], newFakeSnapshot(target, name))
+	job["state"] = "SUCCESS"
+}
+
+// finishCopies completes the one-time replications held running.
+func (f *fakeTrueNAS) finishCopies() {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	for _, job := range f.records["core.job"] {
+		if job["method"] == "replication.run_onetime" && job["state"] == "RUNNING" {
+			f.finishCopy(job)
+		}
+	}
 }
 
 // handleSnapshot gives snapshots the ZFS rules TrueNAS enforces: an immediate
@@ -256,6 +314,25 @@ func (f *fakeTrueNAS) handleSnapshot(method string, params []any) (any, *client.
 		}
 		f.remove("pool.snapshot", id)
 		return true, nil, true
+	case "pool.dataset.rename":
+		from := fmt.Sprint(params[0])
+		opts, _ := params[1].(map[string]any)
+		to := fmt.Sprint(opts["new_name"])
+		dataset := f.find("pool.dataset", from)
+		if dataset == nil {
+			return nil, &client.RPCError{Code: -32001, Message: from + " does not exist"}, true
+		}
+		if opts["force"] != true {
+			return nil, &client.RPCError{Code: -32602, Message: "[EINVAL] pool.dataset.rename.force: No safety checks are performed when renaming ZFS resources"}, true
+		}
+		dataset["id"], dataset["name"] = to, to
+		for _, snapshot := range f.records["pool.snapshot"] {
+			if snapshot["dataset"] == from {
+				name := fmt.Sprint(snapshot["snapshot_name"])
+				snapshot["dataset"], snapshot["id"], snapshot["name"] = to, to+"@"+name, to+"@"+name
+			}
+		}
+		return nil, nil, true
 	case "pool.dataset.delete":
 		id := fmt.Sprint(params[0])
 		opts, _ := params[1].(map[string]any)
@@ -368,6 +445,11 @@ func (f *fakeTrueNAS) matches(record map[string]any, filters []any) bool {
 			}
 		case "$":
 			if !strings.HasSuffix(value, want) {
+				return false
+			}
+		case "in":
+			list, _ := filter[2].([]any)
+			if !slices.ContainsFunc(list, func(v any) bool { return fmt.Sprint(v) == value }) {
 				return false
 			}
 		case "~":

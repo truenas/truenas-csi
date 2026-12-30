@@ -1231,15 +1231,22 @@ func (s *ControllerServer) createVolumeFromSource(ctx context.Context, req *csi.
 			return nil, status.Error(codes.InvalidArgument, "snapshot ID is required")
 		}
 
-		s.driver.Log().V(LogLevelDebug).Info("Cloning snapshot", "snapshotId", snapshot.SnapshotId, "datasetPath", datasetPath)
-		s.cloneSnapshotMu.RLock()
-		_, err := s.driver.Client().CloneSnapshot(ctx, snapshot.SnapshotId, datasetPath)
-		s.cloneSnapshotMu.RUnlock()
-		if err != nil {
-			if client.IsNotFoundError(err) {
-				return nil, status.Errorf(codes.NotFound, "source snapshot %s not found", snapshot.SnapshotId)
+		var err error
+		if detachedRequested(parameters, paramDetachedVolumesFromSnapshots) {
+			if err := s.copySnapshotDetached(ctx, volumeID, snapshot.SnapshotId, datasetPath, parameters); err != nil {
+				return nil, err
 			}
-			return nil, status.Errorf(codes.Internal, "failed to clone snapshot: %v", err)
+		} else {
+			s.driver.Log().V(LogLevelDebug).Info("Cloning snapshot", "snapshotId", snapshot.SnapshotId, "datasetPath", datasetPath)
+			s.cloneSnapshotMu.RLock()
+			_, err = s.driver.Client().CloneSnapshot(ctx, snapshot.SnapshotId, datasetPath)
+			s.cloneSnapshotMu.RUnlock()
+			if err != nil {
+				if client.IsNotFoundError(err) {
+					return nil, status.Errorf(codes.NotFound, "source snapshot %s not found", snapshot.SnapshotId)
+				}
+				return nil, status.Errorf(codes.Internal, "failed to clone snapshot: %v", err)
+			}
 		}
 
 		requiredBytes := req.CapacityRange.RequiredBytes
@@ -1313,7 +1320,12 @@ func (s *ControllerServer) createVolumeFromSource(ctx context.Context, req *csi.
 			return nil, status.Errorf(codes.NotFound, "source volume not found: %v", err)
 		}
 
-		if err := s.cloneFromVolume(ctx, volumeID, sourceInfo.DatasetPath, datasetPath); err != nil {
+		if detachedRequested(parameters, paramDetachedVolumesFromVolumes) {
+			err = s.copyVolumeDetached(ctx, volumeID, sourceInfo.DatasetPath, datasetPath, parameters)
+		} else {
+			err = s.cloneFromVolume(ctx, volumeID, sourceInfo.DatasetPath, datasetPath)
+		}
+		if err != nil {
 			return nil, err
 		}
 
@@ -1592,6 +1604,9 @@ func (s *ControllerServer) DeleteVolume(ctx context.Context, req *csi.DeleteVolu
 	if err != nil {
 		if client.IsNotFoundError(err) {
 			s.driver.Log().V(LogLevelDebug).Info("Volume already deleted", "volumeId", req.VolumeId)
+			// The CO deletes a volume whose claim went while CreateVolume was
+			// still copying it; the copy is given up on.
+			s.discardDetachedCopy(ctx, req.VolumeId, datasetPath)
 			return &csi.DeleteVolumeResponse{}, nil
 		}
 	}
@@ -1879,8 +1894,9 @@ func (s *ControllerServer) ListVolumes(ctx context.Context, req *csi.ListVolumes
 		if strings.Count(dataset.Name, "/") != 1 {
 			continue
 		}
-		// Deleted, and kept only for its clones and VolumeSnapshots.
-		if volumeDeleted(&dataset) {
+		// Deleted, and kept only for its clones and VolumeSnapshots, or a copy
+		// still being made for a detached volume.
+		if volumeDeleted(&dataset) || strings.HasSuffix(dataset.Name, detachedCopySuffix) {
 			continue
 		}
 

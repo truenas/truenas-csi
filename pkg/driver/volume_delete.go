@@ -24,8 +24,9 @@ var volumeSnapshotName = regexp.MustCompile(`^snapshot-[0-9a-f]{8}-[0-9a-f]{4}-[
 
 // volumeDependents returns what still needs a volume's dataset: the datasets
 // cloned from its snapshots, which are volumes cloned or restored from it, and its
-// VolumeSnapshots. Snapshots its snapshot task or an administrator took are not
-// among them; they go with the dataset.
+// VolumeSnapshots and the snapshots detached copies are being made from.
+// Snapshots its snapshot task or an administrator took are not among them; they
+// go with the dataset.
 func (s *ControllerServer) volumeDependents(ctx context.Context, datasetPath string) (clones, snapshots []string, err error) {
 	clones, err = s.driver.Client().DatasetClones(ctx, datasetPath)
 	if err != nil {
@@ -36,7 +37,7 @@ func (s *ControllerServer) volumeDependents(ctx context.Context, datasetPath str
 		return nil, nil, fmt.Errorf("failed to list the snapshots of %s: %w", datasetPath, err)
 	}
 	for _, snapshot := range all {
-		if _, name, _ := strings.Cut(snapshot.Name, "@"); volumeSnapshotName.MatchString(name) {
+		if _, name, _ := strings.Cut(snapshot.Name, "@"); volumeSnapshotName.MatchString(name) || strings.HasPrefix(name, detachedCopySnapshotPrefix) {
 			snapshots = append(snapshots, snapshot.Name)
 		}
 	}
