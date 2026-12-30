@@ -2,6 +2,7 @@ package client
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"net"
 	"regexp"
@@ -537,12 +538,53 @@ func (p ZFSProperty) GetString() string {
 
 // CreateDataset creates a new ZFS dataset with the specified options.
 func (c *Client) CreateDataset(ctx context.Context, options *DatasetCreateOptions) (*Dataset, error) {
+	if options.EncryptionOptions != nil {
+		enc, err := c.encryptionOptionsForAPI(options.EncryptionOptions)
+		if err != nil {
+			return nil, err
+		}
+		adapted := *options
+		adapted.EncryptionOptions = enc
+		options = &adapted
+	}
 	var result map[string]any
 	err := c.Call(ctx, methodDatasetCreate, []any{options}, &result)
 	if err != nil {
 		return nil, fmt.Errorf("failed to create dataset: %w", err)
 	}
 	return parseDatasetResponse(result), nil
+}
+
+// ErrUnsupportedEncryption reports encryption settings the connected TrueNAS API
+// cannot apply.
+var ErrUnsupportedEncryption = errors.New("encryption settings not supported")
+
+// From API v27 on, TrueNAS always encrypts datasets with AES-256-GCM and has no
+// algorithm option, which it rejects, and takes PBKDF2 iterations from 1,300,000
+// up.
+const (
+	EncryptionAlgorithmAES256GCM = "AES-256-GCM"
+	encryptionPBKDF2ItersMinV27  = 1300000
+)
+
+// encryptionOptionsForAPI returns opts as the connected API takes them: from v27
+// on without the algorithm, which must be AES-256-GCM, and with enough PBKDF2
+// iterations. Earlier APIs take them as they are.
+func (c *Client) encryptionOptionsForAPI(opts *EncryptionOptions) (*EncryptionOptions, error) {
+	if !c.connectedAPIVersion().atLeast(apiV27) {
+		return opts, nil
+	}
+	adapted := *opts
+	if adapted.Algorithm != "" && !strings.EqualFold(adapted.Algorithm, EncryptionAlgorithmAES256GCM) {
+		return nil, fmt.Errorf("%w: TrueNAS 27 and later always encrypt with %s, so the algorithm %s cannot be used",
+			ErrUnsupportedEncryption, EncryptionAlgorithmAES256GCM, adapted.Algorithm)
+	}
+	adapted.Algorithm = ""
+	if adapted.Pbkdf2iters != 0 && adapted.Pbkdf2iters < encryptionPBKDF2ItersMinV27 {
+		return nil, fmt.Errorf("%w: TrueNAS 27 and later need at least %d PBKDF2 iterations, and %d were asked for",
+			ErrUnsupportedEncryption, encryptionPBKDF2ItersMinV27, adapted.Pbkdf2iters)
+	}
+	return &adapted, nil
 }
 
 // GetDataset retrieves a dataset by its path.

@@ -2,6 +2,7 @@ package driver
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"path/filepath"
 	"strconv"
@@ -448,6 +449,9 @@ func (s *ControllerServer) CreateVolume(ctx context.Context, req *csi.CreateVolu
 	}
 
 	if err != nil {
+		if errors.Is(err, client.ErrUnsupportedEncryption) {
+			return nil, status.Errorf(codes.InvalidArgument, "invalid storage class parameters: %v", err)
+		}
 		return nil, status.Errorf(codes.Internal, "failed to create volume: %v", err)
 	}
 
