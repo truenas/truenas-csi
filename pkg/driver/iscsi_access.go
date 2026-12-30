@@ -16,6 +16,8 @@ type iscsiAccess struct {
 	chapUser, chapSecret string
 	peerUser, peerSecret string
 	initiators           []string
+	// pvc is the PVC the volume is for, which describes the objects made for it.
+	pvc string
 }
 
 // iscsiAccessFromParameters reads the requested access control from the
@@ -26,6 +28,7 @@ func iscsiAccessFromParameters(parameters map[string]string) (iscsiAccess, error
 		chapSecret: parameters[paramISCSIChapSecret],
 		peerUser:   parameters[paramISCSIChapPeerUser],
 		peerSecret: parameters[paramISCSIChapPeerSecret],
+		pvc:        pvcOf(parameters),
 	}
 	if initiators := parameters[paramISCSIInitiators]; initiators != "" {
 		a.initiators = strings.Split(initiators, ",")
@@ -100,7 +103,7 @@ func (s *ControllerServer) createISCSIAccess(ctx context.Context, volumeID strin
 	if len(a.initiators) > 0 {
 		initiator, err := s.driver.Client().CreateISCSIInitiator(ctx, &client.ISCSIInitiatorCreateOptions{
 			Initiators: a.initiators,
-			Comment:    fmt.Sprintf("CSI volume %s", volumeID),
+			Comment:    volumeDescription(volumeDescriptionVolume, volumeID, a.pvc, 0),
 		})
 		if err != nil {
 			undo()
@@ -153,7 +156,8 @@ func (s *ControllerServer) ensureISCSITarget(ctx context.Context, volumeID, name
 	if err != nil {
 		return nil, err
 	}
-	target, err = s.driver.Client().CreateISCSITargetWithGroup(ctx, name, fmt.Sprintf("CSI volume %s", volumeID), group)
+	target, err = s.driver.Client().CreateISCSITargetWithGroup(ctx, name,
+		volumeDescription(volumeDescriptionVolume, volumeID, a.pvc, maxISCSITargetAliasLength), group)
 	if err != nil {
 		undo()
 		return nil, fmt.Errorf("failed to create iSCSI target: %w", err)

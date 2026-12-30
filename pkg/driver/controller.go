@@ -569,6 +569,7 @@ func (s *ControllerServer) createNFSVolume(ctx context.Context, volumeID, datase
 		datasetOpts.InheritEncryption = &inheritEncryption
 		s.driver.Log().V(LogLevelDebug).Info("Enabling encryption for dataset", "dataset", datasetPath, "algorithm", encOpts.Algorithm)
 	}
+	labelNewDataset(datasetOpts, pvcOf(parameters))
 
 	dataset, err := s.driver.Client().CreateDataset(ctx, datasetOpts)
 	if err != nil {
@@ -588,7 +589,7 @@ func (s *ControllerServer) createNFSVolume(ctx context.Context, volumeID, datase
 
 	shareOpts := &client.NFSShareCreateOptions{
 		Path:     mountpoint,
-		Comment:  fmt.Sprintf("CSI volume %s", volumeID),
+		Comment:  volumeDescription(volumeDescriptionVolume, volumeID, pvcOf(parameters), 0),
 		Enabled:  true,
 		ReadOnly: false,
 	}
@@ -765,6 +766,7 @@ func (s *ControllerServer) buildZVOLCreateOptions(datasetPath string, capacityBy
 		opts.InheritEncryption = &inheritEncryption
 		s.driver.Log().V(LogLevelDebug).Info("Enabling encryption for ZVOL", "dataset", datasetPath, "algorithm", encOpts.Algorithm)
 	}
+	labelNewDataset(opts, pvcOf(parameters))
 
 	return opts
 }
@@ -1058,7 +1060,8 @@ func (s *ControllerServer) ensureISCSIChain(ctx context.Context, volumeID, datas
 			return nil, err
 		}
 
-		extent, err = s.driver.Client().CreateISCSIExtent(ctx, extentName, zvolPath, blocksize)
+		extent, err = s.driver.Client().CreateISCSIExtent(ctx, extentName, zvolPath, blocksize,
+			volumeDescription(volumeDescriptionVolume, volumeID, access.pvc, 0))
 		if err != nil {
 			return nil, fmt.Errorf("failed to create iSCSI extent: %w", err)
 		}
@@ -1161,7 +1164,8 @@ func (s *ControllerServer) createISCSIVolume(ctx context.Context, volumeID, data
 	iqnBase := s.driver.ResolveISCSIIQNBase(ctx, parameters)
 
 	targetSuffix := makeISCSITargetSuffix(volumeID)
-	target, err := s.driver.Client().CreateISCSITargetWithGroup(ctx, targetSuffix, fmt.Sprintf("CSI volume %s", volumeID), group)
+	target, err := s.driver.Client().CreateISCSITargetWithGroup(ctx, targetSuffix,
+		volumeDescription(volumeDescriptionVolume, volumeID, access.pvc, maxISCSITargetAliasLength), group)
 	if err != nil {
 		undoAccess()
 		s.driver.Client().DeleteDataset(ctx, datasetPath, &client.DatasetDeleteOptions{Recursive: true, Force: true})
@@ -1176,7 +1180,8 @@ func (s *ControllerServer) createISCSIVolume(ctx context.Context, volumeID, data
 		}
 	}
 
-	extent, err := s.driver.Client().CreateISCSIExtent(ctx, makeISCSIExtentName(volumeID), zvolPath, blocksize)
+	extent, err := s.driver.Client().CreateISCSIExtent(ctx, makeISCSIExtentName(volumeID), zvolPath, blocksize,
+		volumeDescription(volumeDescriptionVolume, volumeID, access.pvc, 0))
 	if err != nil {
 		// Full cleanup: target, initiator, auth, dataset
 		s.driver.Client().DeleteISCSITarget(ctx, target.ID, &client.ISCSITargetDeleteOptions{Force: true})
@@ -1252,6 +1257,7 @@ func (s *ControllerServer) createVolumeFromSource(ctx context.Context, req *csi.
 				return nil, status.Errorf(codes.Internal, "failed to clone snapshot: %v", err)
 			}
 		}
+		s.labelDataset(ctx, datasetPath, pvcOf(parameters))
 
 		requiredBytes := req.CapacityRange.RequiredBytes
 		if requiredBytes > 0 && requiredBytes < minVolumeSize {
@@ -1332,6 +1338,7 @@ func (s *ControllerServer) createVolumeFromSource(ctx context.Context, req *csi.
 		if err != nil {
 			return nil, err
 		}
+		s.labelDataset(ctx, datasetPath, pvcOf(parameters))
 
 		requiredBytes := req.CapacityRange.RequiredBytes
 		if requiredBytes > 0 && requiredBytes < minVolumeSize {
@@ -1412,7 +1419,7 @@ func (s *ControllerServer) createNFSShareForClone(ctx context.Context, volumeID,
 
 	shareOpts := &client.NFSShareCreateOptions{
 		Path:     mountpoint,
-		Comment:  fmt.Sprintf("CSI volume clone %s", volumeID),
+		Comment:  volumeDescription(volumeDescriptionClone, volumeID, pvcOf(parameters), 0),
 		Enabled:  true,
 		ReadOnly: false,
 	}
@@ -1464,14 +1471,16 @@ func (s *ControllerServer) createISCSITargetForClone(ctx context.Context, volume
 	}
 
 	targetSuffix := makeISCSITargetSuffix(volumeID)
-	target, err := s.driver.Client().CreateISCSITargetWithGroup(ctx, targetSuffix, fmt.Sprintf("CSI volume clone %s", volumeID), group)
+	target, err := s.driver.Client().CreateISCSITargetWithGroup(ctx, targetSuffix,
+		volumeDescription(volumeDescriptionClone, volumeID, access.pvc, maxISCSITargetAliasLength), group)
 	if err != nil {
 		undoAccess()
 		return nil, err
 	}
 
 	zvolPath := fmt.Sprintf("zvol/%s", datasetPath)
-	extent, err := s.driver.Client().CreateISCSIExtent(ctx, makeISCSIExtentName(volumeID), zvolPath, defaultISCSIBlocksize)
+	extent, err := s.driver.Client().CreateISCSIExtent(ctx, makeISCSIExtentName(volumeID), zvolPath, defaultISCSIBlocksize,
+		volumeDescription(volumeDescriptionClone, volumeID, access.pvc, 0))
 	if err != nil {
 		s.driver.Client().DeleteISCSITarget(ctx, target.ID, &client.ISCSITargetDeleteOptions{Force: true})
 		undoAccess()

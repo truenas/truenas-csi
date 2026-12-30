@@ -10,6 +10,7 @@ A Container Storage Interface (CSI) driver for [TrueNAS 25.10.0+](https://www.tr
 - **Dynamic provisioning** - Automatic volume creation and deletion
 - **Volume expansion** - Online resize of volumes
 - **Snapshots and clones** - CSI snapshot support for backup and cloning, with optional detached copies ([docs](docs/snapshots.md))
+- **Reusing volumes** - Volumes are labelled with their claim on TrueNAS and can be given to a new cluster as static PVs ([docs](docs/reusing-volumes.md))
 - **CHAP authentication** - Secure iSCSI connections
 - **ZFS compression** - LZ4, ZSTD, GZIP, and other algorithms
 - **ZFS encryption** - Dataset-level encryption with key management
