@@ -90,6 +90,10 @@ helm install truenas-csi truenas-csi/truenas-csi \
   --set truenas.insecureSkipTLS=true
 ```
 
+The chart is also published as an OCI artifact, for Flux, Argo CD and other tools
+that take OCI sources: skip `helm repo add` and install
+`oci://ghcr.io/truenas/charts/truenas-csi` instead of `truenas-csi/truenas-csi`.
+
 Set the TrueNAS user the API key belongs to as well (`truenas.apiUser`, or the
 `username` key of the credentials Secret in the manifest and on OpenShift). The
 driver needs it on TrueNAS 28, and with it the driver logs in with SCRAM from

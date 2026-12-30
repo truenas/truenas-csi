@@ -22,6 +22,9 @@ helm install truenas-csi truenas-csi/truenas-csi \
   --set truenas.insecureSkipTLS=true
 ```
 
+The chart is also published as an OCI artifact: skip `helm repo add` and install
+`oci://ghcr.io/truenas/charts/truenas-csi` instead of `truenas-csi/truenas-csi`.
+
 ## Values
 
 ### TrueNAS connection
