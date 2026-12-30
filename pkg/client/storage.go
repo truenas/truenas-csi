@@ -114,6 +114,9 @@ type Dataset struct {
 	// UserProperties holds the dataset's own user properties ("module:name"),
 	// leaving out those it inherits.
 	UserProperties map[string]string `json:"-"`
+	// Encrypted reports whether the dataset is encrypted, with its own key or one
+	// it inherits.
+	Encrypted bool `json:"-"`
 }
 
 // datasetUserPropertiesField is where a dataset query returns user properties, and
@@ -545,12 +548,13 @@ func (c *Client) CreateDataset(ctx context.Context, options *DatasetCreateOption
 // GetDataset retrieves a dataset by its path.
 // Returns ErrNotFound if the dataset does not exist.
 func (c *Client) GetDataset(ctx context.Context, path string) (*Dataset, error) {
-	// Request extra properties to include capacity fields (refquota, volsize) and
-	// the origin of a clone. An empty Properties list tells TrueNAS to not return
-	// extra properties; user properties come either way.
+	// Request extra properties to include capacity fields (refquota, volsize), the
+	// origin of a clone, and encryption, without which TrueNAS 27 leaves out
+	// "encrypted". An empty Properties list tells TrueNAS to not return extra
+	// properties; user properties come either way.
 	options := &DatasetQueryOptions{
 		Extra: DatasetGetExtraOptions{
-			Properties: []string{"refquota", "volsize", "refreservation", datasetOriginProperty},
+			Properties: []string{"refquota", "volsize", "refreservation", datasetOriginProperty, datasetEncryptionProperty},
 		},
 	}
 
@@ -669,6 +673,7 @@ func parseDatasetResponse(result map[string]any) *Dataset {
 	}
 	dataset.Origin = getParsedString(result, datasetOriginProperty)
 	dataset.UserProperties = localUserProperties(result)
+	dataset.Encrypted, _ = result["encrypted"].(bool)
 
 	return dataset
 }
@@ -698,6 +703,30 @@ func (c *Client) SetDatasetUserProperty(ctx context.Context, dataset, key, value
 		return fmt.Errorf("failed to set %s on dataset %s: %w", key, dataset, err)
 	}
 	return nil
+}
+
+// FindDatasetsByNameSuffix returns the names of the datasets, in every pool, whose
+// name ends with suffix.
+func (c *Client) FindDatasetsByNameSuffix(ctx context.Context, suffix string) ([]string, error) {
+	options := map[string]any{
+		"select": []string{"name"},
+		"extra": map[string]any{
+			"flat":              true,
+			"retrieve_children": false,
+			"properties":        []string{},
+		},
+	}
+	var results []struct {
+		Name string `json:"name"`
+	}
+	if err := c.Call(ctx, methodDatasetQuery, []any{[][]any{{"name", "$", suffix}}, options}, &results); err != nil {
+		return nil, fmt.Errorf("failed to find datasets named *%s: %w", suffix, err)
+	}
+	names := make([]string, 0, len(results))
+	for _, r := range results {
+		names = append(names, r.Name)
+	}
+	return names, nil
 }
 
 // DatasetsWithUserProperty returns the datasets, in every pool, that have the user
@@ -760,6 +789,8 @@ func (c *Client) ListDatasets(ctx context.Context, pool string) ([]Dataset, erro
 const (
 	datasetOriginFilterField = "origin.rawvalue"
 	datasetOriginProperty    = "origin"
+	// datasetEncryptionProperty is the ZFS property behind a query's "encrypted".
+	datasetEncryptionProperty = "encryption"
 )
 
 // DatasetClones returns the datasets cloned from a snapshot of dataset: deleting

@@ -9,7 +9,7 @@ A Container Storage Interface (CSI) driver for [TrueNAS 25.10.0+](https://www.tr
 - **NVMe-oF/TCP volumes** - Block storage over NVMe over Fabrics (TCP) with optional DH-CHAP authentication
 - **Dynamic provisioning** - Automatic volume creation and deletion
 - **Volume expansion** - Online resize of volumes
-- **Snapshots and clones** - CSI snapshot support for backup and cloning ([docs](docs/snapshots.md))
+- **Snapshots and clones** - CSI snapshot support for backup and cloning, with optional detached copies ([docs](docs/snapshots.md))
 - **CHAP authentication** - Secure iSCSI connections
 - **ZFS compression** - LZ4, ZSTD, GZIP, and other algorithms
 - **ZFS encryption** - Dataset-level encryption with key management
@@ -206,6 +206,8 @@ For a TrueNAS certificate issued by a private CA, see
 | `compression` | ZFS compression algorithm | `OFF`, `LZ4`, `GZIP[-1\|-9]`, `ZSTD[-1..-9]`, `ZLE`, `LZJB` |
 | `sync` | ZFS sync mode | `STANDARD`, `ALWAYS`, `DISABLED` |
 | `sparse` | Thin-provision the ZVOL (iSCSI/NVMe-oF); default `false` | `true`, `false` |
+| `detachedVolumesFromSnapshots` | A volume restored from a VolumeSnapshot is a full copy instead of a ZFS clone; see [Detached volumes](docs/snapshots.md#detached-volumes); default `false` | `true`, `false` |
+| `detachedVolumesFromVolumes` | A volume cloned from another PVC is a full copy instead of a ZFS clone; default `false` | `true`, `false` |
 
 Delete-time behavior (optional): `forceDelete` (`true`/`false`) forces removal of
 busy resources; `deleteExtentsWithTarget` (`true`/`false`, default `true`) removes

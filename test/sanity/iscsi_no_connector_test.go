@@ -203,17 +203,30 @@ type iscsiTestVolume struct {
 // volume.
 func stageISCSIVolume(t *testing.T, cc csi.ControllerClient, nc csi.NodeClient, name, stagingPath string, capability *csi.VolumeCapability, adjust ...func(*iscsiTestVolume)) *iscsiTestVolume {
 	t.Helper()
+	return stageISCSIVolumeFrom(t, cc, nc, name, stagingPath, capability, nil, nil, adjust...)
+}
+
+// stageISCSIVolumeFrom is stageISCSIVolume for a volume created from source (nil
+// for an empty one), with the StorageClass parameters params on top of the
+// protocol.
+func stageISCSIVolumeFrom(t *testing.T, cc csi.ControllerClient, nc csi.NodeClient, name, stagingPath string, capability *csi.VolumeCapability, source *csi.VolumeContentSource, params map[string]string, adjust ...func(*iscsiTestVolume)) *iscsiTestVolume {
+	t.Helper()
 	tctx := context.Background()
 
 	ni, err := nc.NodeGetInfo(tctx, &csi.NodeGetInfoRequest{})
 	if err != nil {
 		t.Fatalf("NodeGetInfo: %v", err)
 	}
+	parameters := map[string]string{"protocol": "iscsi"}
+	for k, v := range params {
+		parameters[k] = v
+	}
 	cv, err := cc.CreateVolume(tctx, &csi.CreateVolumeRequest{
-		Name:               name,
-		CapacityRange:      &csi.CapacityRange{RequiredBytes: testVolumeBytes},
-		VolumeCapabilities: []*csi.VolumeCapability{capability},
-		Parameters:         map[string]string{"protocol": "iscsi"},
+		Name:                name,
+		CapacityRange:       &csi.CapacityRange{RequiredBytes: testVolumeBytes},
+		VolumeCapabilities:  []*csi.VolumeCapability{capability},
+		Parameters:          parameters,
+		VolumeContentSource: source,
 	})
 	if err != nil {
 		t.Fatalf("CreateVolume: %v", err)
