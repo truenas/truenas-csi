@@ -189,7 +189,7 @@ func TestLogoutISCSITarget_OutlastsTheLibraryLimit(t *testing.T) {
 		t.Fatalf("logoutISCSITarget() with a 4-second logout = %v", err)
 	}
 	want := []string{
-		"-m node -T " + connectTestIQN + " -p 10.0.0.1 -u",
+		"-m node -T " + connectTestIQN + " -p " + connectTestPortal + " -u",
 		"-m node -T " + connectTestIQN + " -o delete",
 	}
 	if got := f.calls(t); strings.Join(got, "\n") != strings.Join(want, "\n") {

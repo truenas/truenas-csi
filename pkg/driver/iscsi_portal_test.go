@@ -2,6 +2,7 @@ package driver
 
 import (
 	"context"
+	"os"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -59,16 +60,84 @@ func TestStage_IPv6Portal(t *testing.T) {
 	}
 }
 
-// iscsiadm reads a bare IPv6 address as a whole address with no port, so logout
-// passes the portal's host without brackets.
-func TestLogoutISCSITarget_IPv6Portal(t *testing.T) {
-	f := slowISCSIAdm{dir: t.TempDir(), loginDelay: "0"}
-	f.install(t)
+// Logout names the portal with its port, as the login did: iscsiadm reads a portal
+// without a port as port 3260, not as any port. An IPv6 address keeps its brackets.
+func TestLogoutISCSITarget_UsesThePortalsPort(t *testing.T) {
+	tests := []struct{ portal, want string }{
+		{"10.0.0.1:3261", "10.0.0.1:3261"},
+		{"10.0.0.1", "10.0.0.1:3260"},
+		{"[fd97:abcd::1000]:3261", "[fd97:abcd::1000]:3261"},
+		{ipv6TestPortal, ipv6TestPortal},
+	}
+	for _, tt := range tests {
+		f := slowISCSIAdm{dir: t.TempDir(), loginDelay: "0"}
+		f.install(t)
+		if err := logoutISCSITarget(connectTestIQN, []string{tt.portal}); err != nil {
+			t.Fatalf("logoutISCSITarget(%s) = %v", tt.portal, err)
+		}
+		if indexOf(f.calls(t), "-m node -T "+connectTestIQN+" -p "+tt.want+" -u") < 0 {
+			t.Errorf("portal %s: no logout from %s; calls:\n%s", tt.portal, tt.want, strings.Join(f.calls(t), "\n"))
+		}
+	}
+}
 
-	if err := logoutISCSITarget(connectTestIQN, []string{ipv6TestPortal}); err != nil {
-		t.Fatalf("logoutISCSITarget() = %v", err)
+// portalMatchingISCSIAdm installs a stand-in iscsiadm with a session to iqn through
+// portal 10.0.0.1:3261, which logs out only when asked for that portal: like
+// iscsiadm, it reads 10.0.0.1 as port 3260 and finds no session there. Deleting the
+// node record fails while the session is up.
+func portalMatchingISCSIAdm(t *testing.T, iqn string) (sessionFile string) {
+	t.Helper()
+	dir := t.TempDir()
+	sessionFile = filepath.Join(dir, "session")
+	script := `#!/bin/sh
+case "$*" in
+  "-m node -T ` + iqn + ` -p 10.0.0.1:3261 -u") rm -f "` + sessionFile + `" ;;
+  *" -u") echo 'iscsiadm: No matching sessions found' >&2; exit 21 ;;
+  *"-o delete")
+    if [ -f "` + sessionFile + `" ]; then
+      echo 'iscsiadm: Could not execute operation on all records: session exists' >&2; exit 15
+    fi ;;
+esac
+exit 0
+`
+	if err := os.WriteFile(filepath.Join(dir, "iscsiadm"), []byte(script), 0o755); err != nil {
+		t.Fatal(err)
 	}
-	if indexOf(f.calls(t), "-m node -T "+connectTestIQN+" -p fd97:abcd::1000 -u") < 0 {
-		t.Errorf("no logout from fd97:abcd::1000; calls:\n%s", strings.Join(f.calls(t), "\n"))
+	if err := os.WriteFile(sessionFile, nil, 0o600); err != nil {
+		t.Fatal(err)
 	}
+	t.Setenv("PATH", dir+string(os.PathListSeparator)+os.Getenv("PATH"))
+	return sessionFile
+}
+
+// Unstaging a volume on a portal port other than 3260 logs out of its session,
+// whether the portal comes from the connector file or, with no file, from the
+// session itself. Logging out of port 3260 instead found no session, and deleting
+// the node record then failed on every retry, so the volume was never released.
+func TestCleanupISCSISession_LogsOutOnThePortalsPort(t *testing.T) {
+	t.Run("connector file", func(t *testing.T) {
+		dir := useTempConnectorDir(t)
+		session := portalMatchingISCSIAdm(t, connectTestIQN)
+		connector := `{"volume_name":"pvc-abc","target_iqn":"` + connectTestIQN + `","target_portal":["10.0.0.1:3261"]}`
+		if err := os.WriteFile(filepath.Join(dir, sanitizeISCSIVolumeID("tank/pvc-abc")+".connector"), []byte(connector), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if err := (&ISCSIHandler{log: logr.Discard()}).cleanupISCSISession("tank/pvc-abc"); err != nil {
+			t.Fatalf("cleanupISCSISession() = %v", err)
+		}
+		if _, err := os.Stat(session); err == nil {
+			t.Error("still logged in after cleanupISCSISession reported success")
+		}
+	})
+	t.Run("found by name", func(t *testing.T) {
+		useTempConnectorDir(t)
+		session := portalMatchingISCSIAdm(t, unstageTargetIQN)
+		fakeISCSISysfs(t, map[string]fakeISCSISession{"1": {targetIQN: unstageTargetIQN, portals: [][2]string{{"10.0.0.1", "3261"}}}})
+		if err := (&ISCSIHandler{log: logr.Discard()}).cleanupISCSISession(unstageVolumeID); err != nil {
+			t.Fatalf("cleanupISCSISession() = %v", err)
+		}
+		if _, err := os.Stat(session); err == nil {
+			t.Error("still logged in after cleanupISCSISession reported success")
+		}
+	})
 }
