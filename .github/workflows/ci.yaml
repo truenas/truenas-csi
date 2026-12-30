@@ -1,0 +1,105 @@
+name: CI
+
+# Builds and tests every pull request, Dependabot's included, and every push to
+# master. The sanity tests under test/sanity need a TrueNAS appliance and do not
+# run here.
+on:
+  pull_request:
+  push:
+    branches:
+      - master
+
+permissions:
+  contents: read
+
+jobs:
+  driver:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up Go
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+
+      - name: Build
+        run: go build ./...
+
+      - name: Vet
+        run: go vet ./...
+
+      - name: Unit tests
+        run: go test $(go list ./... | grep -v /test/sanity) -count=1
+
+      - name: Formatting (both modules)
+        run: make fmt-check
+
+  operator:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: operator
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up Go
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: operator/go.mod
+
+      - name: Build
+        run: go build ./...
+
+      - name: Tests
+        run: make test
+
+  chart:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up Go
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+
+      - name: Set up Helm
+        uses: azure/setup-helm@v4
+
+      - name: Lint the chart
+        run: make chart-lint
+
+      - name: Chart matches deploy/truenas-csi-driver.yaml
+        run: make verify-chart
+
+  # Every image builds, which also catches a dependency update that needs a newer
+  # Go than a Dockerfile's builder image has.
+  images:
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - context: .
+            dockerfile: Dockerfile
+          - context: .
+            dockerfile: Dockerfile.ubi
+          - context: operator
+            dockerfile: Dockerfile
+          - context: operator
+            dockerfile: Dockerfile.ubi
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Copy the license into the operator's build context
+        if: matrix.context == 'operator'
+        run: cp LICENSE operator/LICENSE
+
+      - name: Build ${{ matrix.context }}/${{ matrix.dockerfile }}
+        run: docker build -f ${{ matrix.dockerfile }} .
+        working-directory: ${{ matrix.context }}

@@ -1,0 +1,48 @@
+# Weekly dependency updates, as pull requests against master that the CI workflow
+# builds and tests. Minor and patch updates are grouped so each area gets one pull
+# request a week; major updates come one at a time.
+version: 2
+updates:
+  - package-ecosystem: gomod
+    directory: "/"
+    schedule:
+      interval: weekly
+    groups:
+      go-minor-and-patch:
+        update-types:
+          - minor
+          - patch
+
+  - package-ecosystem: gomod
+    directory: "/operator"
+    schedule:
+      interval: weekly
+    groups:
+      # The Kubernetes libraries and controller-runtime are released together and
+      # have to move together.
+      kubernetes:
+        patterns:
+          - "k8s.io/*"
+          - "sigs.k8s.io/*"
+      go-minor-and-patch:
+        update-types:
+          - minor
+          - patch
+
+  # Base and builder images in Dockerfile and Dockerfile.ubi. Images pinned to a
+  # moving tag such as latest are left alone.
+  - package-ecosystem: docker
+    directories:
+      - "/"
+      - "/operator"
+    schedule:
+      interval: weekly
+
+  - package-ecosystem: github-actions
+    directory: "/"
+    schedule:
+      interval: weekly
+    groups:
+      actions:
+        patterns:
+          - "*"
