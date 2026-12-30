@@ -4,8 +4,36 @@ entries:
   - annotations:
       artifacthub.io/license: Apache-2.0
     apiVersion: v2
+    appVersion: 1.5.0
+    created: "2026-12-30T18:44:45.888025439-05:00"
+    description: CSI driver for TrueNAS SCALE, providing NFS, iSCSI and NVMe-oF/TCP
+      persistent volumes
+    digest: b5081f0d687735458c9da70fe3a59a445e05b6b3e16bb9e23342ba2537ca7b4f
+    home: https://github.com/truenas/truenas-csi
+    keywords:
+    - csi
+    - storage
+    - truenas
+    - zfs
+    - nfs
+    - iscsi
+    - nvme-of
+    kubeVersion: '>=1.20.0-0'
+    maintainers:
+    - name: TrueNAS
+      url: https://github.com/truenas/truenas-csi
+    name: truenas-csi
+    sources:
+    - https://github.com/truenas/truenas-csi
+    type: application
+    urls:
+    - https://raw.githubusercontent.com/truenas/truenas-csi/master/charts/truenas-csi-1.5.0.tgz
+    version: 1.5.0
+  - annotations:
+      artifacthub.io/license: Apache-2.0
+    apiVersion: v2
     appVersion: 1.4.0
-    created: "2026-10-05T14:32:05.192945833-04:00"
+    created: "2026-12-30T18:44:45.887330448-05:00"
     description: CSI driver for TrueNAS SCALE, providing NFS, iSCSI and NVMe-oF/TCP
       persistent volumes
     digest: 3a1b9f326447d54beb3fec20e3b026a4a07f68cb7f3685c7a71f7e9d70589367
@@ -33,7 +61,7 @@ entries:
       artifacthub.io/license: Apache-2.0
     apiVersion: v2
     appVersion: 1.3.0
-    created: "2026-10-05T14:32:05.192379957-04:00"
+    created: "2026-12-30T18:44:45.886267625-05:00"
     description: CSI driver for TrueNAS SCALE, providing NFS, iSCSI and NVMe-oF/TCP
       persistent volumes
     digest: 8d8bf0f0831896f5b5a3f29b25f056c268a1b21154b80b7cb638f7c1e387d7c0
@@ -57,4 +85,4 @@ entries:
     urls:
     - https://raw.githubusercontent.com/truenas/truenas-csi/master/charts/truenas-csi-1.3.0.tgz
     version: 1.3.0
-generated: "2026-10-05T14:32:05.191123252-04:00"
+generated: "2026-12-30T18:44:45.884991729-05:00"
