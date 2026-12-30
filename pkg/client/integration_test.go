@@ -446,7 +446,7 @@ func TestIntegration_ISCSIFullWorkflow(t *testing.T) {
 	// Create Extent
 	t.Run("CreateExtent", func(t *testing.T) {
 		disk := "zvol/" + zvolName
-		extent, err := client.CreateISCSIExtent(ctx, targetName+"-extent", disk, 512)
+		extent, err := client.CreateISCSIExtent(ctx, targetName+"-extent", disk, 512, "")
 		if err != nil {
 			t.Fatalf("CreateISCSIExtent failed: %v", err)
 		}

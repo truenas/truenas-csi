@@ -491,7 +491,7 @@ func TestCreateISCSIExtent_Success(t *testing.T) {
 
 	client := connectTestClient(t, mock)
 
-	extent, err := client.CreateISCSIExtent(testContext(t), "extent1", "zvol/tank/vol1", 512)
+	extent, err := client.CreateISCSIExtent(testContext(t), "extent1", "zvol/tank/vol1", 512, "")
 
 	assertNoError(t, err)
 	assertNotNil(t, extent)

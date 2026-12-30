@@ -163,6 +163,11 @@ func (f *fakeTrueNAS) handle(method string, params []any) (any, *client.RPCError
 			if _, ok := enc["algorithm"]; ok && strings.HasPrefix(f.apiVersion, "v27") {
 				return nil, &client.RPCError{Code: -32602, Message: "[EINVAL] data.FILESYSTEM.encryption_options.algorithm: Extra inputs are not permitted"}
 			}
+			// Created from a list, returned as TrueNAS returns them.
+			if props, ok := record["user_properties"].([]any); ok {
+				delete(record, "user_properties")
+				applyUserPropertyUpdates(record, props)
+			}
 			record["id"] = record["name"]
 		} else {
 			record["id"] = f.nextID

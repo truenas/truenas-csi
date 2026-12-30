@@ -129,10 +129,12 @@ const (
 
 // datasetUserPropertyUpdate sets one user property in a pool.dataset.update.
 type datasetUserPropertyUpdate struct {
-	Updates []userPropertyValue `json:"user_properties_update"`
+	Updates []UserProperty `json:"user_properties_update"`
 }
 
-type userPropertyValue struct {
+// UserProperty is a ZFS user property ("module:name") and its value, as dataset
+// creation and updates take them.
+type UserProperty struct {
 	Key   string `json:"key"`
 	Value string `json:"value"`
 }
@@ -155,6 +157,7 @@ type DatasetCreateOptions struct {
 	Comments        string         `json:"comments,omitempty"`
 	CreateAncestors bool           `json:"create_ancestors,omitempty"`
 	Properties      map[string]any `json:"properties,omitempty"`
+	UserProperties  []UserProperty `json:"user_properties,omitempty"`
 	// Encryption options
 	Encryption        bool               `json:"encryption,omitempty"`
 	EncryptionOptions *EncryptionOptions `json:"encryption_options,omitempty"`
@@ -326,6 +329,7 @@ type ISCSIExtentCreateOptions struct {
 	Disk      string `json:"disk,omitempty"`
 	BlockSize int    `json:"blocksize"`
 	Enabled   bool   `json:"enabled"`
+	Comment   string `json:"comment,omitempty"`
 }
 
 // ISCSITargetExtent represents the association between an iSCSI target and extent.
@@ -740,7 +744,7 @@ func localUserProperties(result map[string]any) map[string]string {
 
 // SetDatasetUserProperty sets the user property key ("module:name") on dataset.
 func (c *Client) SetDatasetUserProperty(ctx context.Context, dataset, key, value string) error {
-	update := datasetUserPropertyUpdate{Updates: []userPropertyValue{{Key: key, Value: value}}}
+	update := datasetUserPropertyUpdate{Updates: []UserProperty{{Key: key, Value: value}}}
 	if err := c.Call(ctx, methodDatasetUpdate, []any{dataset, update}, nil); err != nil {
 		return fmt.Errorf("failed to set %s on dataset %s: %w", key, dataset, err)
 	}
@@ -1101,14 +1105,16 @@ func (c *Client) ListISCSITargets(ctx context.Context) ([]ISCSITarget, error) {
 	return targets, nil
 }
 
-// CreateISCSIExtent creates a new iSCSI extent backed by a disk.
-func (c *Client) CreateISCSIExtent(ctx context.Context, name, disk string, blocksize int) (*ISCSIExtent, error) {
+// CreateISCSIExtent creates a new iSCSI extent backed by a disk, described by
+// comment.
+func (c *Client) CreateISCSIExtent(ctx context.Context, name, disk string, blocksize int, comment string) (*ISCSIExtent, error) {
 	params := &ISCSIExtentCreateOptions{
 		Name:      name,
 		Type:      "DISK",
 		Disk:      disk,
 		BlockSize: blocksize,
 		Enabled:   true,
+		Comment:   comment,
 	}
 
 	var extent ISCSIExtent
