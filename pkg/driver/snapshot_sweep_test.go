@@ -35,7 +35,7 @@ func seedSnapshot(f *fakeTrueNAS, dataset, name, clone string) string {
 	f.records["pool.snapshot"] = append(f.records["pool.snapshot"], snapshot)
 	if clone != "" {
 		f.records["pool.dataset"] = append(f.records["pool.dataset"], map[string]any{
-			"id": clone, "name": clone, "type": datasetTypeVolume, "origin": snapshot["id"],
+			"id": clone, "name": clone, "type": datasetTypeVolume, "origin": fakeOrigin(snapshot["id"].(string)),
 		})
 	}
 	return snapshot["id"].(string)
