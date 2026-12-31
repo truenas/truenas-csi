@@ -75,8 +75,10 @@ spec:
         x-descriptors:
         - urn:alm:descriptor:com.tectonic.ui:podCount
       - description: |-
-          CredentialsSecret is the name of the Secret containing the TrueNAS API key
-          The secret must have a key named "api-key"
+          CredentialsSecret is the name of the Secret containing the TrueNAS API key,
+          under the key "api-key". An optional "username" key names the TrueNAS user the
+          API key belongs to, which TrueNAS 28 requires; with it the driver logs in with
+          SCRAM from TrueNAS 27 on.
         displayName: Credentials Secret
         path: credentialsSecret
         x-descriptors:
@@ -104,7 +106,7 @@ spec:
         x-descriptors:
         - urn:alm:descriptor:com.tectonic.ui:text
       - description: |-
-          ISCSIPortal is the iSCSI portal address in the format "ip:port" (e.g., "192.168.1.100:3260")
+          ISCSIPortal is the iSCSI portal address in the format "ip:port" (e.g., "192.168.1.100:3260", or "[fd00::10]:3260" for IPv6)
           Required if using iSCSI storage classes
         displayName: iSCSI Portal
         path: iscsiPortal
@@ -142,7 +144,7 @@ spec:
         x-descriptors:
         - urn:alm:descriptor:com.tectonic.ui:selector:Node
       - description: |-
-          NVMeOFPortal is the NVMe-oF/TCP portal address in the format "ip:port" (e.g., "192.168.1.100:4420")
+          NVMeOFPortal is the NVMe-oF/TCP portal address in the format "ip:port" (e.g., "192.168.1.100:4420", or "[fd00::10]:4420" for IPv6)
           Optional; auto-derived from the TrueNAS URL host (port 4420) if omitted
         displayName: NVMe-oF Portal
         path: nvmeofPortal
