@@ -22,8 +22,8 @@ metadata:
       ]
     capabilities: Full Lifecycle
     categories: Storage
-    containerImage: quay.io/truenas_solutions/truenas-csi-operator@sha256:c6fda521ff1d8b15b368173ec1b4a3206f4c1e0da2801242ca4ab59dcd4b5548
-    createdAt: "2026-10-05T18:39:09Z"
+    containerImage: quay.io/truenas_solutions/truenas-csi-operator@sha256:554183a4356fb9d8350e626bba35b7105ada0dbbe2df30bc1b1acba10bf95bfa
+    createdAt: "2026-12-31T00:14:57Z"
     description: Deploys and manages the TrueNAS CSI driver for dynamic volume provisioning
     features.operators.openshift.io/cnf: "false"
     features.operators.openshift.io/cni: "false"
@@ -35,11 +35,11 @@ metadata:
     features.operators.openshift.io/token-auth-aws: "false"
     features.operators.openshift.io/token-auth-azure: "false"
     features.operators.openshift.io/token-auth-gcp: "false"
-    operators.operatorframework.io/builder: operator-sdk-v1.42.0
+    operators.operatorframework.io/builder: operator-sdk-v1.42.3
     operators.operatorframework.io/project_layout: go.kubebuilder.io/v4
     repository: https://github.com/truenas/truenas-csi
     support: TrueNAS
-  name: truenas-csi.v1.4.0
+  name: truenas-csi.v1.5.0
   namespace: placeholder
 spec:
   apiservicedefinitions: {}
@@ -78,8 +78,10 @@ spec:
             x-descriptors:
               - urn:alm:descriptor:com.tectonic.ui:podCount
           - description: |-
-              CredentialsSecret is the name of the Secret containing the TrueNAS API key
-              The secret must have a key named "api-key"
+              CredentialsSecret is the name of the Secret containing the TrueNAS API key,
+              under the key "api-key". An optional "username" key names the TrueNAS user the
+              API key belongs to, which TrueNAS 28 requires; with it the driver logs in with
+              SCRAM from TrueNAS 27 on.
             displayName: Credentials Secret
             path: credentialsSecret
             x-descriptors:
@@ -107,7 +109,7 @@ spec:
             x-descriptors:
               - urn:alm:descriptor:com.tectonic.ui:text
           - description: |-
-              ISCSIPortal is the iSCSI portal address in the format "ip:port" (e.g., "192.168.1.100:3260")
+              ISCSIPortal is the iSCSI portal address in the format "ip:port" (e.g., "192.168.1.100:3260", or "[fd00::10]:3260" for IPv6)
               Required if using iSCSI storage classes
             displayName: iSCSI Portal
             path: iscsiPortal
@@ -145,7 +147,7 @@ spec:
             x-descriptors:
               - urn:alm:descriptor:com.tectonic.ui:selector:Node
           - description: |-
-              NVMeOFPortal is the NVMe-oF/TCP portal address in the format "ip:port" (e.g., "192.168.1.100:4420")
+              NVMeOFPortal is the NVMe-oF/TCP portal address in the format "ip:port" (e.g., "192.168.1.100:4420", or "[fd00::10]:4420" for IPv6)
               Optional; auto-derived from the TrueNAS URL host (port 4420) if omitted
             displayName: NVMe-oF Portal
             path: nvmeofPortal
@@ -572,8 +574,8 @@ spec:
                       - name: LIVENESS_PROBE_IMAGE
                         value: registry.k8s.io/sig-storage/livenessprobe@sha256:7fe80915b3cb9fb1d09dbd300a0682cafa8ab93947cd3ddc3e15a8250621bf24
                       - name: DRIVER_IMAGE
-                        value: quay.io/truenas_solutions/truenas-csi@sha256:fb669f220d1eea7c04f34757d2f3f414a702f4ae111c82bb65fa9e3280d33819
-                    image: quay.io/truenas_solutions/truenas-csi-operator@sha256:c6fda521ff1d8b15b368173ec1b4a3206f4c1e0da2801242ca4ab59dcd4b5548
+                        value: quay.io/truenas_solutions/truenas-csi@sha256:b90e13d5e52439210b4b71ae6aa0334c790f2883c2a508d9adaa06dae5444f99
+                    image: quay.io/truenas_solutions/truenas-csi-operator@sha256:554183a4356fb9d8350e626bba35b7105ada0dbbe2df30bc1b1acba10bf95bfa
                     livenessProbe:
                       httpGet:
                         path: /healthz
@@ -674,9 +676,9 @@ spec:
     name: TrueNAS
     url: https://www.truenas.com
   relatedImages:
-    - image: quay.io/truenas_solutions/truenas-csi-operator@sha256:c6fda521ff1d8b15b368173ec1b4a3206f4c1e0da2801242ca4ab59dcd4b5548
+    - image: quay.io/truenas_solutions/truenas-csi-operator@sha256:554183a4356fb9d8350e626bba35b7105ada0dbbe2df30bc1b1acba10bf95bfa
       name: truenas-csi-operator
-    - image: quay.io/truenas_solutions/truenas-csi@sha256:fb669f220d1eea7c04f34757d2f3f414a702f4ae111c82bb65fa9e3280d33819
+    - image: quay.io/truenas_solutions/truenas-csi@sha256:b90e13d5e52439210b4b71ae6aa0334c790f2883c2a508d9adaa06dae5444f99
       name: truenas-csi
     - image: registry.k8s.io/sig-storage/csi-attacher@sha256:4f6b1289ffe62dbe3d2317dd938cd9dd3fb0a7c0088d505cde4effa1e0771dc2
       name: csi-attacher
@@ -690,5 +692,5 @@ spec:
       name: csi-snapshotter
     - image: registry.k8s.io/sig-storage/livenessprobe@sha256:7fe80915b3cb9fb1d09dbd300a0682cafa8ab93947cd3ddc3e15a8250621bf24
       name: livenessprobe
-  version: 1.4.0
-  replaces: truenas-csi.v1.3.0
+  version: 1.5.0
+  replaces: truenas-csi.v1.4.0
