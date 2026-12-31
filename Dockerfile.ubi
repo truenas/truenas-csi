@@ -33,7 +33,7 @@ RUN dnf -y update \
 # Stage the nvme binary and its shared libraries (libnvme, libjson-c, crypto, ...)
 # without enumerating each by hand. ldd may report libs under /lib64 or /usr/lib64
 # (the former is a symlink to the latter), so copy all resolved deps except the
-# glibc core that ubi-minimal already provides, into /usr/lib64.
+# glibc core into one directory; the final stage takes only those UBI lacks.
 RUN mkdir -p /nvme-deps/usr/lib64 \
     && cp -L /usr/sbin/nvme /nvme-deps/nvme \
     && ldd /usr/sbin/nvme | awk '/=>/ {print $3}' \
@@ -59,12 +59,14 @@ LABEL name="truenas-csi" \
       com.redhat.component="truenas-csi-container" \
       maintainer="TrueNAS <support@truenas.com>"
 
-# Install base packages available in UBI
+# Install base packages available in UBI. dbus-libs is for nvme-cli: libraries UBI
+# has come from its packages, so its security updates apply to them.
 RUN microdnf update -y \
     && microdnf install -y --setopt=install_weak_deps=0 \
     ca-certificates \
     util-linux \
     procps-ng \
+    dbus-libs \
     && microdnf clean all \
     && rm -rf /var/cache/yum
 
@@ -93,15 +95,20 @@ COPY --from=packages /usr/sbin/xfs_repair /usr/sbin/
 COPY --from=packages /usr/sbin/xfs_growfs /usr/sbin/
 COPY --from=packages /usr/sbin/resize2fs /usr/sbin/
 COPY --from=packages /usr/lib64/libext2fs.so* /usr/lib64/
-COPY --from=packages /usr/lib64/libcom_err.so* /usr/lib64/
 COPY --from=packages /usr/lib64/libe2p.so* /usr/lib64/
 COPY --from=packages /usr/lib64/libinih.so* /usr/lib64/
 COPY --from=packages /usr/lib64/liburcu.so* /usr/lib64/
 COPY --from=packages /usr/lib64/liburcu-common.so* /usr/lib64/
 
-# Copy nvme-cli (NVMe-oF) and its shared libraries from the packages stage
+# Copy nvme-cli (NVMe-oF) and the shared libraries it needs that UBI lacks. Copying
+# one UBI already has would replace the file its package installed, so the image
+# would report a patched package while running the CentOS build.
 COPY --from=packages /nvme-deps/nvme /usr/sbin/nvme
-COPY --from=packages /nvme-deps/usr/lib64/ /usr/lib64/
+COPY --from=packages /nvme-deps/usr/lib64/ /tmp/nvme-libs/
+RUN for lib in /tmp/nvme-libs/*; do \
+        [ -e "/usr/lib64/${lib##*/}" ] || cp -a "$lib" /usr/lib64/; \
+    done \
+    && rm -rf /tmp/nvme-libs
 
 # Copy license file (required for certification)
 COPY LICENSE /licenses/LICENSE
