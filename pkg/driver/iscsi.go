@@ -259,9 +259,9 @@ func (h *ISCSIHandler) Stage(ctx context.Context, req *StageRequest) (*StageResu
 		mountFlags = append(mountFlags, mountOptionNouuid)
 	}
 
-	// Format and mount device using SafeFormatAndMount
+	// Format and mount device safely (refuses to format on EIO or non-zero data)
 	h.log.V(LogLevelDebug).Info("FormatAndMount device", "device", devicePath, "stagingPath", req.StagingPath, "fsType", fsType)
-	if err := h.mounter.FormatAndMount(devicePath, req.StagingPath, fsType, mountFlags); err != nil {
+	if err := safeFormatAndMount(h.mounter, h.log, devicePath, req.StagingPath, fsType, mountFlags); err != nil {
 		return nil, fmt.Errorf("failed to format and mount device: %w", err)
 	}
 
@@ -432,7 +432,7 @@ func (h *ISCSIHandler) waitForTargetDevice(ctx context.Context, iqn string, lun 
 		}
 		if device := iscsiSessionsDevice(sessions, lun); device != "" {
 			path := filepath.Join(iscsiDevDir, device)
-			if _, err := os.Stat(path); err == nil {
+			if err := isBlockDeviceReady(path); err == nil {
 				return path, nil
 			}
 		}

@@ -192,7 +192,7 @@ func (h *NVMeOFHandler) Stage(ctx context.Context, req *StageRequest) (*StageRes
 		mountFlags = append(mountFlags, mountOptionNouuid)
 	}
 
-	if err := h.mounter.FormatAndMount(devicePath, req.StagingPath, fsType, mountFlags); err != nil {
+	if err := safeFormatAndMount(h.mounter, h.log, devicePath, req.StagingPath, fsType, mountFlags); err != nil {
 		return nil, fmt.Errorf("failed to format and mount device: %w", err)
 	}
 
