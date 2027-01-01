@@ -213,6 +213,10 @@ For a TrueNAS certificate issued by a private CA, see
 | `sparse` | Thin-provision the ZVOL (iSCSI/NVMe-oF); default `false` | `true`, `false` |
 | `detachedVolumesFromSnapshots` | A volume restored from a VolumeSnapshot is a full copy instead of a ZFS clone; see [Detached volumes](docs/snapshots.md#detached-volumes); default `false` | `true`, `false` |
 | `detachedVolumesFromVolumes` | A volume cloned from another PVC is a full copy instead of a ZFS clone; default `false` | `true`, `false` |
+| `nameTemplate` | Optional Go template for deterministic volume dataset/ZVOL names (fields: `.PVCNamespace`, `.PVCName`, `.PVName`; requires `--extra-create-metadata` on `csi-provisioner`, which the Helm chart enables by default) | e.g. `{{ .PVCNamespace }}-{{ .PVCName }}` or `{{ .PVCNamespace }}/{{ .PVCName }}` |
+| `namePrefix` | Optional prefix prepended to volume names | string |
+| `nameSuffix` | Optional suffix appended to volume names | string |
+| `adoptExisting` | Allow `CreateVolume` with `nameTemplate` to adopt a compatible pre-existing TrueNAS dataset/ZVOL (e.g. after a cluster rebuild); default `false` | `true`, `false` |
 
 Delete-time behavior (optional): `forceDelete` (`true`/`false`) forces removal of
 busy resources; `deleteExtentsWithTarget` (`true`/`false`, default `true`) removes

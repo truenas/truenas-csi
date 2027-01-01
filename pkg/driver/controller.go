@@ -289,6 +289,11 @@ func (s *ControllerServer) validateStorageClassParameters(ctx context.Context, p
 		}
 	}
 
+	// Validate deterministic naming and adoption parameters
+	if err := validateNamingParameters(parameters); err != nil {
+		return err
+	}
+
 	return nil
 }
 
@@ -357,7 +362,10 @@ func (s *ControllerServer) CreateVolume(ctx context.Context, req *csi.CreateVolu
 
 	defer func() { s.driver.metrics.RecordVolumeOperation(protocol, volumeOperationCreate, err) }()
 
-	volumeName := SanitizeVolumeName(req.Name)
+	volumeName, deterministic, err := resolveVolumeName(req.Name, parameters)
+	if err != nil {
+		return nil, status.Errorf(codes.InvalidArgument, "%v", err)
+	}
 	datasetPath := pool + "/" + volumeName
 	if dsPath, ok := parameters[paramDatasetPath]; ok && dsPath != "" {
 		datasetPath = pool + "/" + dsPath + "/" + volumeName
@@ -380,10 +388,38 @@ func (s *ControllerServer) CreateVolume(ctx context.Context, req *csi.CreateVolu
 			volumeID)
 	}
 	if err == nil && existingDataset != nil {
-		// Volume already exists - check if compatible (idempotency)
+		// When deterministic naming (nameTemplate) is used, require adoptExisting=true
+		// before attaching to a pre-existing dataset so a new PVC does not silently
+		// bind to leftover data unless explicitly opted in.
+		if deterministic && !isAdoptExistingEnabled(parameters) {
+			return nil, status.Errorf(codes.AlreadyExists,
+				"volume %s already exists (set %s=true on the StorageClass to adopt existing volumes)",
+				volumeID, paramAdoptExisting)
+		}
+		// Never adopt a pre-existing dataset when a volume content source
+		// (snapshot restore or volume clone) was requested; otherwise the
+		// requested dataSource would be silently ignored.
+		if deterministic && req.VolumeContentSource != nil {
+			return nil, status.Errorf(codes.AlreadyExists,
+				"volume %s already exists and cannot be adopted when a volume content source is specified",
+				volumeID)
+		}
+
+		// Verify the existing dataset type matches the requested protocol.
+		wantType := datasetTypeFilesystem
+		if protocol == ProtocolISCSI || protocol == ProtocolNVMeOF {
+			wantType = datasetTypeVolume
+		}
+		if existingDataset.Type != "" && existingDataset.Type != wantType {
+			return nil, status.Errorf(codes.AlreadyExists,
+				"volume %s already exists with dataset type %s, incompatible with protocol %s",
+				volumeID, existingDataset.Type, protocol)
+		}
+
+		// Volume already exists - check if compatible (idempotency / adoption)
 		var existingCapacity int64
 		if existingDataset.Type == datasetTypeVolume {
-			// iSCSI ZVOL - use Volsize
+			// iSCSI/NVMe-oF ZVOL - use Volsize
 			existingCapacity = existingDataset.Volsize
 		} else {
 			// NFS filesystem - use RefQuota
@@ -412,11 +448,9 @@ func (s *ControllerServer) CreateVolume(ctx context.Context, req *csi.CreateVolu
 			returnedCapacity = requiredBytes
 		}
 
-		// For ZVOL-backed volumes, ensure the full protocol chain exists (iSCSI
-		// target/extent/targetextent, or NVMe-oF subsystem/namespace). A previous
-		// CreateVolume may have created the ZVOL but failed before completing that
-		// setup (e.g., due to a WebSocket connection drop).
-		volumeContext := parameters
+		// Ensure the full protocol chain exists for the existing dataset/ZVOL
+		// (handles both interrupted CreateVolume retries and cross-cluster adoption).
+		volumeContext := copyParameters(parameters)
 		if existingDataset.Type == datasetTypeVolume {
 			switch protocol {
 			case ProtocolISCSI:
@@ -426,6 +460,11 @@ func (s *ControllerServer) CreateVolume(ctx context.Context, req *csi.CreateVolu
 			}
 			if err != nil {
 				return nil, status.Errorf(codes.Internal, "failed to ensure %s resources for existing volume: %v", protocol, err)
+			}
+		} else if protocol == ProtocolNFS {
+			volumeContext, err = s.ensureNFSShare(ctx, volumeID, existingDataset, parameters)
+			if err != nil {
+				return nil, status.Errorf(codes.Internal, "failed to ensure nfs share for existing volume: %v", err)
 			}
 		}
 
@@ -550,8 +589,8 @@ func (s *ControllerServer) createNFSVolume(ctx context.Context, volumeID, datase
 		Properties:  make(map[string]any),
 	}
 
-	// Enable ancestor creation when datasetPath places volumes in a subdirectory
-	if _, ok := parameters[paramDatasetPath]; ok {
+	// Enable ancestor creation when datasetPath or nameTemplate places volumes in a subdirectory
+	if _, ok := parameters[paramDatasetPath]; ok || strings.Count(datasetPath, "/") > 1 {
 		datasetOpts.CreateAncestors = true
 	}
 
@@ -636,6 +675,36 @@ func (s *ControllerServer) createNFSVolume(ctx context.Context, volumeID, datase
 // records it, so the names must not change for existing volumes.
 const volumeTargetNamePrefix = "csi-"
 
+// ensureNFSShare verifies that an NFS share exists for an existing filesystem
+// dataset (creating it if missing) and returns the populated volume context.
+func (s *ControllerServer) ensureNFSShare(ctx context.Context, volumeID string, dataset *client.Dataset, parameters map[string]string) (map[string]string, error) {
+	mountpoint := dataset.Mountpoint
+	if mountpoint == "" {
+		mountpoint = filepath.Join(DefaultMountpoint, dataset.Name)
+	}
+
+	share, err := s.driver.Client().GetNFSShareByPath(ctx, mountpoint)
+	if err != nil || share == nil {
+		shareOpts := &client.NFSShareCreateOptions{
+			Path:     mountpoint,
+			Comment:  volumeDescription(volumeDescriptionVolume, volumeID, pvcOf(parameters), 0),
+			Enabled:  true,
+			ReadOnly: false,
+		}
+		applyNFSShareParameters(shareOpts, parameters)
+		if _, err := s.driver.Client().CreateNFSShare(ctx, shareOpts); err != nil {
+			return nil, fmt.Errorf("failed to create NFS share for existing dataset %s: %w", dataset.Name, err)
+		}
+	}
+
+	volCtx := copyParameters(parameters)
+	if s.driver.NFSServer() != "" {
+		volCtx[PublishContextNFSServer] = s.driver.NFSServer()
+	}
+	volCtx[PublishContextNFSPath] = mountpoint
+	return volCtx, nil
+}
+
 // makeISCSITargetSuffix creates a valid iSCSI target name suffix from a volume ID.
 // The name is converted to lowercase and non-allowed characters are replaced with
 // dashes to comply with TrueNAS's requirement: lowercase alphanumeric, dot, dash,
@@ -652,19 +721,13 @@ func makeISCSITargetSuffix(volumeID string) string {
 		}
 	}
 	suffix = string(result)
-	if len(suffix) > maxISCSITargetNameLength {
-		suffix = suffix[:maxISCSITargetNameLength]
-	}
-	return suffix
+	return truncateWithHash(suffix, maxISCSITargetNameLength)
 }
 
 // makeISCSIExtentName creates a valid iSCSI extent name from a volume ID.
 // TrueNAS limits extent names to 64 characters.
 func makeISCSIExtentName(volumeID string) string {
-	if len(volumeID) > maxISCSIExtentNameLength {
-		return volumeID[:maxISCSIExtentNameLength]
-	}
-	return volumeID
+	return truncateWithHash(volumeID, maxISCSIExtentNameLength)
 }
 
 // maxNVMeSubsysNameLength bounds the generated subsystem name. The full subnqn
@@ -743,7 +806,7 @@ func (s *ControllerServer) buildZVOLCreateOptions(datasetPath string, capacityBy
 		Properties:   make(map[string]any),
 	}
 
-	if _, ok := parameters[paramDatasetPath]; ok {
+	if _, ok := parameters[paramDatasetPath]; ok || strings.Count(datasetPath, "/") > 1 {
 		opts.CreateAncestors = true
 	}
 
