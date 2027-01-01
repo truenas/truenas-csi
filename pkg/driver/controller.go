@@ -396,6 +396,14 @@ func (s *ControllerServer) CreateVolume(ctx context.Context, req *csi.CreateVolu
 				"volume %s already exists (set %s=true on the StorageClass to adopt existing volumes)",
 				volumeID, paramAdoptExisting)
 		}
+		// Never adopt a pre-existing dataset when a volume content source
+		// (snapshot restore or volume clone) was requested; otherwise the
+		// requested dataSource would be silently ignored.
+		if deterministic && req.VolumeContentSource != nil {
+			return nil, status.Errorf(codes.AlreadyExists,
+				"volume %s already exists and cannot be adopted when a volume content source is specified",
+				volumeID)
+		}
 
 		// Verify the existing dataset type matches the requested protocol.
 		wantType := datasetTypeFilesystem

@@ -1,8 +1,13 @@
 package driver
 
 import (
+	"context"
 	"strings"
 	"testing"
+
+	"github.com/container-storage-interface/spec/lib/go/csi"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
 )
 
 func TestValidateNamingParameters(t *testing.T) {
@@ -213,5 +218,59 @@ func TestTruncateWithHash_NoCollision(t *testing.T) {
 	}
 	if t1 == t2 {
 		t.Errorf("expected distinct target suffixes for distinct long volume IDs, both got %q", t1)
+	}
+}
+
+func TestCreateVolume_AdoptExistingRejectsContentSource(t *testing.T) {
+	f, s := detachedController(t)
+	seedVolumeDataset(f, "tank/default-my-pvc")
+
+	baseParams := map[string]string{
+		paramProtocol:      ProtocolNFS,
+		paramPool:          "tank",
+		paramNameTemplate:  "{{ .PVCNamespace }}-{{ .PVCName }}",
+		paramAdoptExisting: "true",
+		paramPVCNamespace:  "default",
+		paramPVCName:       "my-pvc",
+	}
+
+	tests := []struct {
+		name     string
+		source   *csi.VolumeContentSource
+		wantCode codes.Code
+	}{
+		{
+			name:     "snapshot dataSource rejected on existing dataset",
+			source:   fromSnapshot(detachedSourceSnapshot),
+			wantCode: codes.AlreadyExists,
+		},
+		{
+			name:     "volume clone dataSource rejected on existing dataset",
+			source:   fromVolume(detachedSource),
+			wantCode: codes.AlreadyExists,
+		},
+		{
+			name:     "no dataSource adopts existing dataset",
+			source:   nil,
+			wantCode: codes.OK,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			resp, err := s.CreateVolume(context.Background(), &csi.CreateVolumeRequest{
+				Name:                "pvc-1234",
+				CapacityRange:       &csi.CapacityRange{RequiredBytes: minVolumeSize},
+				VolumeCapabilities:  []*csi.VolumeCapability{nfsVolumeCapability()},
+				Parameters:          baseParams,
+				VolumeContentSource: tt.source,
+			})
+			if status.Code(err) != tt.wantCode {
+				t.Fatalf("CreateVolume() error = %v (code %v), want code %v", err, status.Code(err), tt.wantCode)
+			}
+			if tt.wantCode == codes.OK && resp.GetVolume().GetVolumeId() != "tank/default-my-pvc" {
+				t.Errorf("VolumeId = %q, want %q", resp.GetVolume().GetVolumeId(), "tank/default-my-pvc")
+			}
+		})
 	}
 }
